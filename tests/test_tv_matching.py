@@ -55,6 +55,30 @@ class TVSearch(unittest.TestCase):
         self.agent["searchDaumTV"](self.results, self.media(
             "슈츠 (2018) {platform-KBS2} {daum-123} - S01E01 [720p].mp4"), "ko")
 
+    def test_film_card_only_after_no_tv_result(self):
+        self.agent['daumTVCandidates'] = lambda q: []
+        def film(q):
+            self.assertEqual(q, '봉순이: 사랑하면 죽는 여자')
+            return None, '130911', q
+        self.agent['tvFilmCard'] = film
+        media = self.media('봉순이, 사랑하면 죽는 여자 (2016) - S01E01 [720p].mp4')
+        self.agent['searchDaumTV'](self.results, media, 'ko')
+        self.assertEqual(self.rows[0]['id'], 'movie-130911')
+
+    def test_comma_title_matches_before_subtitle_retry(self):
+        self.agent['daumTVCandidates'] = lambda q: [dict(id='1', title=q, year='2015')]
+        self.agent['tvFilmCard'] = lambda q: self.fail("unexpected film lookup")
+        self.agent['searchDaumTV'](self.results, SimpleNamespace(show="킬미, 힐미", year="2015", filename=None), "ko")
+        self.assertEqual(self.rows[0]['name'], "킬미, 힐미")
+
+    def test_same_title_with_wrong_year_requires_manual_search(self):
+        media = SimpleNamespace(show='미라클', year='2022', filename=None)
+        self.agent['daumTVCandidates'] = lambda q: [dict(id='4', title='미라클', year='2004')]
+        self.agent['searchDaumTV'](self.results, media, 'ko')
+        self.assertFalse(self.rows)
+        self.agent['searchDaumTV'](self.results, media, 'ko', True)
+        self.assertEqual(self.rows[0]['year'], '2004')
+
     def test_id_precedes_text_even_when_name_differs(self):
         self.search(lambda title, ident: [dict(id=ident, title="다른 작품", year="2002")])
         self.assertEqual(self.calls, [("슈츠", "123")])
@@ -69,7 +93,7 @@ class TVSearch(unittest.TestCase):
             return [dict(id="333", title="슈츠", year="2011")]
         self.search(lookup)
         self.assertEqual(self.calls, [("슈츠", "123"), ("슈츠 KBS2", None), ("슈츠", None), ("슈츠 2018", None)])
-        self.assertEqual([x["id"] for x in self.rows], ["789", "333"])
+        self.assertEqual([x["id"] for x in self.rows], ["789"])
 
     def test_episode_only_and_folder_tag_with_unknown_quality(self):
         for mode in ('/작품/Season 01/', '/Series/', ''):

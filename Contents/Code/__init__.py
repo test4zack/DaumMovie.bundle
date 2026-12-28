@@ -270,7 +270,7 @@ TV_YEAR_ALIAS = Regex(r'^(.+?)\s*\([^()]+\)\s+([0-9]{4})$')
 def tvTitleKey(title):
   return Regex(r'[ ._!?:,-]+').sub('', unicodedata.normalize('NFC', unicode(title)).lower())
 
-def searchDaumTV(results, media, lang):
+def searchDaumTV(results, media, lang, manual=False):
   title, year, platform, daum_id = tvIdentity(media)
   if not title:
     return
@@ -320,9 +320,51 @@ def searchDaumTV(results, media, lang):
     if exact:
       break
 
+  # 다음에서 TV 카드 없이 영화로만 제공하는 웹드라마의 부제 표기.
+  if not candidates and year and (u', ' in title or u': ' in title):
+    try:
+      card, film_id, film_title = tvFilmCard(title.replace(u', ', u': ', 1))
+      if film_id and tvTitleKey(film_title) == key:
+        results.Append(MetadataSearchResult(id='movie-'+film_id, name=film_title, year=year, score=90, lang=lang))
+    except Exception:
+      Log.Debug(traceback.format_exc())
+    return
+
   for score, item in sorted(candidates.values(), key=lambda pair: -pair[0]):
     Log.Debug('ID=%s, title=%s, year=%s, score=%d' % (item['id'], item['title'], item['year'], score))
-    results.Append(MetadataSearchResult(id=item['id'], name=item['title'], year=item['year'], score=score, lang=lang))
+    if manual or not (year and item['year'] and int(year) != int(item['year'])):
+      results.Append(MetadataSearchResult(id=item['id'], name=item['title'], year=item['year'], score=score, lang=lang))
+
+def tvFilmCard(title, film_id=None):
+  query = urllib.quote(title.encode('utf8'))
+  url = DAUM_MOVIE_DETAIL % (query, film_id, 'movie-info') if film_id else DAUM_MOVIE_SRCH % query
+  detail = HTML.ElementFromURL(url)
+  card = detail.xpath('//div[@id="em1Coll"]/div[@class="card_comp"]')[0]
+  link = card.xpath('.//div[@class="area_tit"]//a')[0].get('href')
+  params = urlparse.parse_qs(urlparse.urlsplit(link.encode('utf8')).query)
+  identifier = params.get('spId', [''])[0]
+  if not identifier.isdigit() or (film_id and identifier != film_id):
+    return None, None, None
+  return card, identifier, card.xpath('.//div[@class="area_tit"]//a')[0].text.strip()
+
+def updateTVFromFilm(metadata, media):
+  card, identifier, title = tvFilmCard(media.title.replace(u', ', u': ', 1), metadata.id[6:])
+  if not identifier:
+    return
+  metadata.title = title
+  metadata.title_sort = unicodedata.normalize('NFD' if Prefs['use_title_decomposition'] else 'NFC', title)
+  # 줄거리
+  for summary in card.xpath('.//p[@class="desc_story mg_cont"]'):
+    metadata.summary = summary.text.strip()
+
+  # 포스터
+  for poster_url in card.xpath('.//div[@class="item-thumb"]//img/@data-original-src'):
+    poster_url = originalImageUrlFromCdnUrl(poster_url)
+    if poster_url not in metadata.posters:
+      try:
+        metadata.posters[poster_url] = Proxy.Preview(HTTP.Request(poster_url, cacheTime=0), sort_order=len(metadata.posters) + 1)
+      except: pass
+
 
 def updateDaumMovie(metadata, media):
   # (1) from detail page
@@ -493,6 +535,10 @@ def updateDaumMovie(metadata, media):
   Log.Debug('Total %d posters, %d artworks' %(len(metadata.posters), len(metadata.art)))
 
 def updateDaumTV(metadata, media):
+  if metadata.id.startswith('movie-'):
+    updateTVFromFilm(metadata, media)
+    return
+
   def metadata_for(season, ep): 
     return metadata.seasons[season].episodes[ep] if season in metadata.seasons and ep in metadata.seasons[season].episodes else None
   
@@ -1252,7 +1298,7 @@ class DaumMovieTvAgent(Agent.TV_Shows):
   accepts_from = ['com.plexapp.agents.localmedia']
 
   def search(self, results, media, lang, manual=False):
-    return searchDaumTV(results, media, lang)
+    return searchDaumTV(results, media, lang, manual)
 
   def update(self, metadata, media, lang):
     Log.Info("in update ID = %s" % metadata.id)
