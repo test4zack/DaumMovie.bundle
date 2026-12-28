@@ -166,20 +166,50 @@ def searchDaumMovie(results, media, lang):
     Log.Debug('ID=%s, media_name=%s, title=%s, year=%s, score=%d' %(item['id'], media_name, item['title'], item['year'], score))
     results.Append(MetadataSearchResult(id=item['id'], name=item['title'], year=item['year'], score=score, lang=lang))
 
-def searchDaumTV(results, media, lang):
-  media_name = unicodedata.normalize('NFC', unicode(media.show)).strip()
-  media_year = media.year
-  # if not media_year and media.filename:
-  #   match = Regex('\D(\d{2})[01]\d[0-3]\d\D').search(os.path.basename(urllib.unquote(media.filename)))
-  #   if match:
-  #     media_year = '20' + match.group(1)
-  Log.Debug("search: %s %s" %(media_name, media_year))
+# 작품명 (첫 방영 연도) {platform-방송사 또는 OTT} {daum-작품ID}
+TV_NAME = Regex(r'^(.+?)\s+\(((?:19|20)\d{2})\)(?=$|[ ._{-])')
+TV_SEASON = Regex(r'(?i)^(?:s(?:eason)?[ ._-]*\d+|specials?)$')
+TV_DAUM_TAG = Regex(r'(?i)\{daum-([1-9][0-9]*)\}')
+TV_PLATFORM_TAG = Regex(r'(?i)\{platform-([^{}]+)\}')
+TV_RELEASE = Regex(r'\s*\[[^\[\]]*\]\s*$')
 
-  # TV검색
-  html = HTML.ElementFromURL(DAUM_TV_SRCH % urllib.quote(media_name.encode('utf8')))
+def tvIdentity(media):
+  show = unicodedata.normalize('NFC', unicode(media.show or '')).strip()
+  sources = []
+  filename = media.filename
+  if filename:
+    raw = filename.encode('utf8') if isinstance(filename, unicode) else filename
+    path = unicodedata.normalize('NFC', urllib.unquote(raw).decode('utf8', 'replace'))
+    folder, name = os.path.split(path)
+    if TV_SEASON.match(os.path.basename(folder)):
+      folder = os.path.dirname(folder)
+    sources.extend([os.path.basename(folder), name])
+  sources.append(show)
+  title, year, daum_id = None, media.year, None
+  platform = None
+  for source in sources:
+    match = TV_NAME.match(source)
+    if match and not title:
+      title, year = match.group(1).strip(), match.group(2)
+    if not platform:
+      tag = TV_PLATFORM_TAG.search(source)
+      if tag:
+        platform = tag.group(1).strip()
+    if not daum_id:
+      tag = TV_DAUM_TAG.search(source)
+      if tag:
+        daum_id = tag.group(1)
+  if not title:
+    title = TV_RELEASE.sub('', TV_PLATFORM_TAG.sub('', TV_DAUM_TAG.sub('', show))).strip()
+  return title, year, platform, daum_id
+
+def daumTVCandidates(media_name, daum_id=None):
+  query = urllib.quote(media_name.encode('utf8'))
+  url = DAUM_TV_DETAIL % (query, daum_id) if daum_id else DAUM_TV_SRCH % query
+  html = HTML.ElementFromURL(url)
   for script in html.xpath('//script[starts-with(.," location.replace")]'):
     try:
-      loc = Regex('location.replace\("(.*?)"\)').search(script.text).group(1)
+      loc = Regex(r'location.replace\("(.*?)"\)').search(script.text).group(1)
       html = HTML.ElementFromURL('https://search.daum.net' + loc)
     except: pass
 
@@ -187,17 +217,26 @@ def searchDaumTV(results, media, lang):
     tvp = html.xpath('//div[@id="tvpColl"]')[0]
   except:
     Log.Debug('No TV matches found')
-    return
+    return []
 
-  items = []
-
-  title, id = Regex('q=(.*?)&coll=(.*?)&spId=(\d+)&spt=(.*?)&').search(tvp.xpath('//div[@class="area_tit"]//a/@href')[0]).group(1, 3)
-  title = urllib.unquote(title)
+  links = tvp.xpath('.//div[@class="area_tit"]//a/@href')
+  if not links:
+    return []
+  href = links[0]
+  params = urlparse.parse_qs(urlparse.urlsplit(href.encode('utf8')).query)
+  id = params.get('spId', [''])[0]
+  title = params.get('q', [''])[0]
+  if not id.isdigit() or not title:
+    return []
+  title = unicodedata.normalize('NFC', title.decode('utf8')).strip()
   try:
-    year = Regex('(\d{2})\.\d{2}\.\d{2}\. ~').search(' | '.join(tvp.xpath('//div[@class="area_tit"]//span[@class="txt_info"]/span/text()'))).group(1)
+    year = Regex(r'(\d{2})\.\d{2}\.\d{2}\. ~').search(' | '.join(tvp.xpath('//div[@class="area_tit"]//span[@class="txt_info"]/span/text()'))).group(1)
     year = '20' + year if int(year) < 69 else '19' + year
   except: year = None
-  items.append({ 'id': id, 'title': title, 'year': year })
+  primary = { 'id': id, 'title': title, 'year': year }
+  if daum_id:
+    return [primary] if id == daum_id else []
+  items = [primary]
 
   # TV검색 > 시리즈
   # 낭만닥터 김사부 (2016)
@@ -206,10 +245,10 @@ def searchDaumTV(results, media, lang):
     html = HTML.ElementFromURL('https://search.daum.net/search%s' % series_a[0].get('href'))
     for li in html.xpath('//div[@id="tvpColl"]//div[@class="cont_pannel cont_clip"]//li'):
       a = li.xpath('.//div[@class="item-title"]//a')[0]
-      id = Regex('spId=(\d+)').search(a.get('href')).group(1)
+      id = Regex(r'spId=(\d+)').search(a.get('href')).group(1)
       title = a.text.strip()
       try:
-        year = Regex('(\d{4})\.\d{2}').search(li.xpath('.//div[@class="item-contents"]//span')[0].text).group(1)
+        year = Regex(r'(\d{4})\.\d{2}').search(li.xpath('.//div[@class="item-contents"]//span')[0].text).group(1)
       except: year = None
       items.append({ 'id': id, 'title': title, 'year': year })
 
@@ -217,18 +256,72 @@ def searchDaumTV(results, media, lang):
   # 연인 (2023), 굿 파트너 (2024)
   for div in tvp.xpath(u'//div[@class="cont_pannel"]/strong[.="동명프로그램"]/following-sibling::div//div[@class="item-bundle-mid"]'):
     a = div.xpath('./div[@class="item-title"]//a')[0]
-    id = Regex('spId=(\d+)').search(a.get('href')).group(1)
+    id = Regex(r'spId=(\d+)').search(a.get('href')).group(1)
     title = a.text.strip()
     try:
-      year = Regex(', (\d{4})\.').search(div.xpath('./div[@class="item-contents"]//dd[@class="program"]/text()[normalize-space()]')[0]).group(1)
+      year = Regex(r', (\d{4})\.').search(div.xpath('./div[@class="item-contents"]//dd[@class="program"]/text()[normalize-space()]')[0]).group(1)
     except: year = None
     items.append({ 'id': id, 'title': title, 'year': year })
 
-  for idx, item in enumerate(items):
-    score = int(levenshteinRatio(media_name, item['title']) * 90)
-    if media_year and item['year']:
-      score += (2 - min(2, abs(int(media_year) - int(item['year'])))) * 5
-    Log.Debug('ID=%s, media_name=%s, title=%s, year=%s, score=%d' %(item['id'], media_name, item['title'], item['year'], score))
+  return items
+
+TV_YEAR_ALIAS = Regex(r'^(.+?)\s*\([^()]+\)\s+([0-9]{4})$')
+
+def tvTitleKey(title):
+  return Regex(r'[ ._!?:,-]+').sub('', unicodedata.normalize('NFC', unicode(title)).lower())
+
+def searchDaumTV(results, media, lang):
+  title, year, platform, daum_id = tvIdentity(media)
+  if not title:
+    return
+  Log.Debug('search: %s %s %s' % (title, year, daum_id))
+  if daum_id:
+    try:
+      tagged = daumTVCandidates(title, daum_id)
+      if tagged:
+        item = tagged[0]
+        if year and item['year'] and str(year) != str(item['year']) and tvTitleKey(title) != tvTitleKey(item['title']):
+          Log.Debug('Daum ID %s has a different title and year' % daum_id)
+        results.Append(MetadataSearchResult(id=daum_id, name=item['title'], year=item['year'] or year, score=100, lang=lang))
+        return
+    except Exception:
+      Log.Debug(traceback.format_exc())
+  queries = [title]
+  if platform:
+    queries.insert(0, u'%s %s' % (title, platform))
+  if year:
+    queries.append(u'%s %s' % (title, year))
+  candidates = {}
+  exact = False
+  key = tvTitleKey(title)
+  for query in queries:
+    try:
+      items = daumTVCandidates(query)
+    except Exception:
+      Log.Debug(traceback.format_exc())
+      continue
+    for item in items:
+      candidate_title = item['title']
+      alias = TV_YEAR_ALIAS.match(candidate_title)
+      if alias and alias.group(2) == str(year) and item['year'] == str(year):
+        candidate_title = alias.group(1)
+      same_title = key and key == tvTitleKey(candidate_title)
+      score = 90 if same_title else int(levenshteinRatio(title, item['title']) * 90)
+      if year and item['year']:
+        if int(year) == int(item['year']):
+          score += 10
+        else:
+          score = min(score, 55)
+      previous = candidates.get(item['id'])
+      if previous is None or previous[0] < score:
+        candidates[item['id']] = (score, item)
+      if score == 100:
+        exact = True
+    if exact:
+      break
+
+  for score, item in sorted(candidates.values(), key=lambda pair: -pair[0]):
+    Log.Debug('ID=%s, title=%s, year=%s, score=%d' % (item['id'], item['title'], item['year'], score))
     results.Append(MetadataSearchResult(id=item['id'], name=item['title'], year=item['year'], score=score, lang=lang))
 
 def updateDaumMovie(metadata, media):
