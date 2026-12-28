@@ -19,6 +19,9 @@ def agent_scope():
         Log=SimpleNamespace(Debug=lambda message: None),
         MetadataSearchResult=lambda **kwargs: kwargs,
     )
+    scope["Thread"] = SimpleNamespace(AcquireLock=lambda key: None, ReleaseLock=lambda key: None)
+    scope["HTTP"] = SimpleNamespace(ClearCookies=lambda: None)
+    exec(source[source.index("def withTransientCookies("):source.index("def daumRequestInterval(")], scope)
     exec(source[start:stop], scope)
     return scope
 
