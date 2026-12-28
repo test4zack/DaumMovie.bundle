@@ -270,22 +270,122 @@ TV_YEAR_ALIAS = Regex(r'^(.+?)\s*\([^()]+\)\s+([0-9]{4})$')
 def tvTitleKey(title):
   return Regex(r'[ ._!?:,-]+').sub('', unicodedata.normalize('NFC', unicode(title)).lower())
 
-def searchDaumTV(results, media, lang, manual=False):
-  title, year, platform, daum_id = tvIdentity(media)
-  if not title:
+def tmdbRequest(path):
+  token = (Prefs['tmdb_token'] or '').strip()
+  if not token:
+    return None
+  if token.lower().startswith('bearer '):
+    token = token[7:].strip()
+  if not token or Regex(r'[^A-Za-z0-9._-]').search(token):
+    Log.Warn('Invalid TMDB read token format')
+    return None
+  try:
+    return JSON.ObjectFromURL('https://api.themoviedb.org/3/' + path,
+                              headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'},
+                              cacheTime=0, timeout=10, follow_redirects=False)
+  except Exception:
+    Log.Warn('TMDB request failed: %s' % path.split('?')[0])
+    return None
+
+def findTmdbTV(title, year):
+  if not title or not year:
+    return None
+  key = tvTitleKey(title)
+  query = 'search/tv?language=ko-KR&query=%s&first_air_date_year=%d' % (urllib.quote(title.encode('utf8')), int(year))
+  data = tmdbRequest(query)
+  if not data:
+    return None
+  matches = []
+  for item in data.get('results', []):
+    if (item.get('first_air_date') or '')[:4] != str(year):
+      continue
+    if key and key in (tvTitleKey(item.get('name') or ''), tvTitleKey(item.get('original_name') or '')):
+      matches.append(item)
+  if len(matches) == 1:
+    return matches[0]
+  return None
+
+def tmdbKorean(value):
+  return value.strip() if value and Regex(u'[가-힣]').search(value) else None
+
+def tmdbPoster(metadata, item):
+  path = item.get('poster_path')
+  if not metadata.posters and path and Regex(r'^/[A-Za-z0-9_-]+[.]jpg$').match(path):
+    url = 'https://image.tmdb.org/t/p/w500' + path
+    metadata.posters[url] = Proxy.Preview(HTTP.Request(url), sort_order=1)
+
+def tmdbSeries(tmdb_id):
+  if not tmdb_id or not tmdb_id.isdigit():
+    return None
+  record = tmdbRequest('tv/%s?language=ko-KR' % tmdb_id)
+  if record and str(record.get('id')) == tmdb_id:
+    return record
+  return None
+
+def fillTmdbTV(metadata, media, record=None, daum_primary=True):
+  if not (Prefs['tmdb_token'] or '').strip():
     return
-  Log.Debug('search: %s %s %s' % (title, year, daum_id))
-  if daum_id:
-    try:
-      tagged = daumTVCandidates(title, daum_id)
-      if tagged:
-        item = tagged[0]
-        if year and item['year'] and str(year) != str(item['year']) and tvTitleKey(title) != tvTitleKey(item['title']):
-          Log.Debug('Daum ID %s has a different title and year' % daum_id)
-        results.Append(MetadataSearchResult(id=daum_id, name=item['title'], year=item['year'] or year, score=100, lang=lang))
-        return
-    except Exception:
-      Log.Debug(traceback.format_exc())
+  # 다음에서 이미 얻은 정보는 보존하고 로컬에 있는 시즌과 회차만 조회한다.
+  seasons = {}
+  for season in media.seasons:
+    if not str(season).isdigit() or int(season) == 0:
+      continue
+    missing = {}
+    for number in media.seasons[season].episodes:
+      if not str(number).isdigit() or int(number) == 0:
+        continue
+      ep = metadata.seasons[season].episodes[number]
+      if not ep.summary or not ep.title or not ep.originally_available_at:
+        missing[int(number)] = ep
+    if missing:
+      seasons[int(season)] = missing
+  if not record:
+    if metadata.id.startswith('tmdb-') or (metadata.summary and metadata.posters and not seasons):
+      return
+    if len(media.seasons) > 1 or (seasons and 1 not in seasons):
+      return
+    title, year = updateTVIdentity(media)
+    if not year and metadata.originally_available_at:
+      year = metadata.originally_available_at.year
+    match = findTmdbTV(title, year)
+    if not match:
+      return
+    record = tmdbSeries(str(match['id']))
+    if not record:
+      return
+  path = 'tv/%s' % record['id']
+  if not daum_primary:
+    metadata.title = tmdbKorean(record.get('name')) or media.title
+    metadata.title_sort = unicodedata.normalize('NFD' if Prefs['use_title_decomposition'] else 'NFC', metadata.title)
+    if record.get('first_air_date'):
+      metadata.originally_available_at = Datetime.ParseDate(record['first_air_date'], '%Y-%m-%d').date()
+    for genre in record.get('genres', []):
+      if tmdbKorean(genre.get('name')):
+        metadata.genres.add(genre['name'])
+    if record.get('networks'):
+      metadata.studio = record['networks'][0].get('name')
+  summary = tmdbKorean(record.get('overview'))
+  if summary and not metadata.summary:
+    metadata.summary = summary
+  tmdbPoster(metadata, record)
+  for sn in seasons:
+    season_data = tmdbRequest('%s/season/%d?language=ko-KR' % (path, sn))
+    if not season_data or season_data.get('season_number') != sn:
+      continue
+    for info in season_data.get('episodes', []):
+      episode = seasons[sn].get(info.get('episode_number'))
+      if episode is None or info.get('season_number') != sn:
+        continue
+      title = tmdbKorean(info.get('name'))
+      if not episode.title and title:
+        episode.title = title
+      summary = tmdbKorean(info.get('overview'))
+      if not episode.summary and summary:
+        episode.summary = summary
+      if not episode.originally_available_at and info.get('air_date'):
+        episode.originally_available_at = Datetime.ParseDate(info['air_date'], '%Y-%m-%d').date()
+
+def rankedDaumTV(title, year, platform=None):
   queries = [title]
   if platform:
     queries.insert(0, u'%s %s' % (title, platform))
@@ -320,20 +420,79 @@ def searchDaumTV(results, media, lang, manual=False):
     if exact:
       break
 
+  return sorted(candidates.values(), key=lambda pair: -pair[0])
+
+def updateTVIdentity(media):
+  title = unicodedata.normalize('NFC', unicode(media.title or '')).strip()
+  match = TV_NAME.match(title)
+  if match:
+    return match.group(1), match.group(2)
+  try:
+    return title, media.year
+  except AttributeError:
+    return title, None
+
+def daumForTmdbTV(media, tmdb_id, record, force=False):
+  title, year = updateTVIdentity(media)
+  if record:
+    title = tmdbKorean(record.get('name')) or title
+    year = (record.get('first_air_date') or '')[:4] or year
+  if not title or not year:
+    return None
+  # 다음 ID와 조회 시각만 저장한다. 간격 설정을 바꾸면 기존 기록에도 즉시 적용한다.
+  cache_key = 'tv-daum-check-' + tmdb_id
+  entry = Dict[cache_key] or {}
+  now = Datetime.TimestampFromDatetime(Datetime.Now())
+  days = int(Prefs['daum_recheck_days'] or '7')
+  if not force and 0 <= now - entry.get('checked', 0) < days * 86400:
+    return entry.get('id')
+  hits = [item for score, item in rankedDaumTV(title, year) if score == 100]
+  daum_id = hits[0]['id'] if len(hits) == 1 else entry.get('id')
+  Dict[cache_key] = {'checked': now, 'id': daum_id}
+  return daum_id
+
+def searchDaumTV(results, media, lang, manual=False):
+  title, year, platform, daum_id = tvIdentity(media)
+  if not title:
+    return
+  Log.Debug('search: %s %s %s' % (title, year, daum_id))
+  if daum_id:
+    try:
+      tagged = daumTVCandidates(title, daum_id)
+      if tagged:
+        item = tagged[0]
+        if year and item['year'] and str(year) != str(item['year']) and tvTitleKey(title) != tvTitleKey(item['title']):
+          Log.Debug('Daum ID %s has a different title and year' % daum_id)
+        results.Append(MetadataSearchResult(id=daum_id, name=item['title'], year=item['year'] or year, score=100, lang=lang))
+        return
+    except Exception:
+      Log.Debug(traceback.format_exc())
+  candidates = rankedDaumTV(title, year, platform)
+  key = tvTitleKey(title)
   # 다음에서 TV 카드 없이 영화로만 제공하는 웹드라마의 부제 표기.
   if not candidates and year and (u', ' in title or u': ' in title):
     try:
       card, film_id, film_title = tvFilmCard(title.replace(u', ', u': ', 1))
       if film_id and tvTitleKey(film_title) == key:
         results.Append(MetadataSearchResult(id='movie-'+film_id, name=film_title, year=year, score=90, lang=lang))
+        return
     except Exception:
       Log.Debug(traceback.format_exc())
-    return
 
-  for score, item in sorted(candidates.values(), key=lambda pair: -pair[0]):
+  best = 0
+  for score, item in candidates:
     Log.Debug('ID=%s, title=%s, year=%s, score=%d' % (item['id'], item['title'], item['year'], score))
     if manual or not (year and item['year'] and int(year) != int(item['year'])):
+      best = max(best, score)
       results.Append(MetadataSearchResult(id=item['id'], name=item['title'], year=item['year'], score=score, lang=lang))
+
+  if best < 90 and year and Prefs['tmdb_token']:
+    try:
+      hit = findTmdbTV(title, year)
+      if hit:
+        results.Append(MetadataSearchResult(id='tmdb-'+str(hit['id']), name=tmdbKorean(hit.get('name')) or title, year=year, score=100, lang=lang))
+    except Exception:
+      Log.Warn('TMDB TV fallback failed')
 
 def tvFilmCard(title, film_id=None):
   query = urllib.quote(title.encode('utf8'))
@@ -534,7 +693,7 @@ def updateDaumMovie(metadata, media):
 
   Log.Debug('Total %d posters, %d artworks' %(len(metadata.posters), len(metadata.art)))
 
-def updateDaumTV(metadata, media):
+def updateDaumTV(metadata, media, daum_id=None):
   if metadata.id.startswith('movie-'):
     updateTVFromFilm(metadata, media)
     return
@@ -564,7 +723,9 @@ def updateDaumTV(metadata, media):
 
   # (1) from detail page
   try:
-    html = HTML.ElementFromURL(DAUM_TV_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id))
+    html = HTML.ElementFromURL(DAUM_TV_DETAIL % (urllib.quote(media.title.encode('utf8')), daum_id or metadata.id))
+    if daum_id and not html.xpath('//div[@id="tvpColl"]'):
+      return False
     #metadata.title = html.xpath('//div[@class="tit_program"]/strong')[0].text
     metadata.title = media.title
     metadata.title_sort = unicodedata.normalize('NFD' if Prefs['use_title_decomposition'] else 'NFC', metadata.title)
@@ -1268,7 +1429,7 @@ def updateDaumTV(metadata, media):
 
 ####################################################################################################
 class DaumMovieAgent(Agent.Movies):
-  name = "Daum Movie"
+  name = "Daum + TMDB"
   languages = [Locale.Language.Korean]
   primary_provider = True
   accepts_from = ['com.plexapp.agents.localmedia']
@@ -1292,7 +1453,7 @@ class DaumMovieAgent(Agent.Movies):
           Log.Info("override with IMDB ID, %s" % metadata.id)
 
 class DaumMovieTvAgent(Agent.TV_Shows):
-  name = "Daum Movie"
+  name = "Daum + TMDB"
   primary_provider = True
   languages = [Locale.Language.Korean]
   accepts_from = ['com.plexapp.agents.localmedia']
@@ -1300,9 +1461,29 @@ class DaumMovieTvAgent(Agent.TV_Shows):
   def search(self, results, media, lang, manual=False):
     return searchDaumTV(results, media, lang, manual)
 
-  def update(self, metadata, media, lang):
+  def update(self, metadata, media, lang, force=False, periodic=False):
     Log.Info("in update ID = %s" % metadata.id)
-    updateDaumTV(metadata, media)
+    from_tmdb = metadata.id.startswith('tmdb-')
+    daum_primary = not from_tmdb
+    record = None
+    try:
+      if from_tmdb:
+        # Plex GUID는 유지하고, 처음 연결한 제공자와 관계없이 다음을 우선한다.
+        tmdb_id = metadata.id[5:]
+        record = tmdbSeries(tmdb_id)
+        daum_id = daumForTmdbTV(media, tmdb_id, record, force and not periodic)
+        if daum_id:
+          daum_primary = updateDaumTV(metadata, media, daum_id) is not False
+      else:
+        updateDaumTV(metadata, media)
+    except Exception:
+      Log.Debug(traceback.format_exc())
+    try:
+      fillTmdbTV(metadata, media, record, daum_primary)
+    except Exception:
+      Log.Warn('Could not apply TMDB metadata')
+    if from_tmdb:
+      return
 
     # override metadata ID
     if Prefs['override_tv_id'] != 'None':

@@ -14,7 +14,7 @@ def agent_scope():
     start = source.index("TV_NAME =")
     stop = source.index("def updateDaumMovie", start)
     scope = dict(
-        os=os, Regex=re.compile, unicode=str, traceback=traceback,
+        Prefs={'tmdb_token': ''}, os=os, Regex=re.compile, unicode=str, traceback=traceback,
         unicodedata=unicodedata, urllib=SimpleNamespace(unquote=unquote_to_bytes),
         Log=SimpleNamespace(Debug=lambda message: None),
         MetadataSearchResult=lambda **kwargs: kwargs,

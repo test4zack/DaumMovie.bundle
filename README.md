@@ -6,7 +6,7 @@ Plex Media Server에 설치
 ==============
 
 1. ZIP을 풀고 `Contents/Info.plist`가 바로 아래에 있는 `DaumMovie.bundle` 폴더를 Plex 데이터 폴더의 `Plug-ins`에 복사합니다. macOS의 기본 경로는 `~/Library/Application Support/Plex Media Server/Plug-ins/DaumMovie.bundle`입니다.
-2. 기존 방식의 에이전트를 지원하는 서버에서 **레거시 에이전트 허용**을 켭니다. Plex Media Server를 재시작한 뒤 TV 프로그램 라이브러리의 스캐너를 `Plex Series Scanner`, 에이전트를 `Daum Movie`, 언어를 한국어로 선택합니다.
+2. 기존 방식의 에이전트를 지원하는 서버에서 **레거시 에이전트 허용**을 켭니다. Plex Media Server를 재시작한 뒤 TV 프로그램 라이브러리의 스캐너를 `Plex Series Scanner`, 에이전트를 `Daum + TMDB`, 언어를 한국어로 선택합니다.
 3. 라이브러리 파일 스캔을 실행합니다. 기존에 잘못 연결된 작품은 일치 항목 수정에서 후보를 확인합니다. 파일을 개명하면 스캔으로 경로 변경을 반영합니다.
 
 에이전트는 Plex가 전달한 제목·연도·경로를 읽어 다음에서 검색합니다. 검색에 필요한 코드는 번들에 포함되어 있습니다. 검색 중 원본 파일을 바꾸지 않습니다. Plex의 미디어 분석기는 영상 내부 속성을 확인하며 파일명에 기록한 해상도는 검색에 쓰이지 않습니다.
@@ -14,7 +14,7 @@ Plex Media Server에 설치
 국내 드라마 파일명
 ==============
 
-Plex Series Scanner와 Daum Movie 에이전트에서 쓰는 기본 형식입니다. 연도별로 보관하면 연도 폴더를 각각 같은 TV 라이브러리의 위치로 등록합니다.
+Plex Series Scanner와 Daum + TMDB 에이전트에서 쓰는 기본 형식입니다. 연도별로 보관하면 연도 폴더를 각각 같은 TV 라이브러리의 위치로 등록합니다.
 
 ```text
 2018/
@@ -54,6 +54,44 @@ Plex Series Scanner와 Daum Movie 에이전트에서 쓰는 기본 형식입니�
 - `python3 -B tests/test_tv_matching.py`로 파일명 파싱, 우선순위, 검색 실패 시 재시도를 확인합니다. 이 명령은 개발용입니다.
 - 기존 매칭 이력을 배제하려면 새 테스트 라이브러리에 같은 드라마를 ID 없이 등록하고, 다른 테스트 라이브러리에서 같은 이름에 다음 ID만 더해 등록합니다. 양쪽의 검색 후보와 최종 작품 ID를 비교합니다. 한쪽에는 잘못된 ID도 넣어 봅니다. 유효하지만 다른 작품의 ID는 그 작품으로 연결되고, 없는 ID는 제목 검색으로 복구됩니다.
 - 작품 ID 연결, 작품 줄거리·포스터 저장, 개별 회차 정보 저장은 각각 확인합니다. 다음 검색 페이지나 방송사 회차 페이지가 바뀌면 일부 정보가 비어 있을 수 있습니다.
+
+TMDB 한국어 보조 검색 (선택)
+==============
+
+이 설정은 드라마 라이브러리에 적용됩니다. 비워 두면 다음 에이전트만 사용합니다. 다음에서 일치하는 작품을 먼저 찾고, 적합한 후보가 없으면 TMDB에서 같은 제목과 첫 방영 연도의 작품을 찾습니다. 같은 조건의 후보가 여러 개면 자동 선택을 보류합니다.
+
+1. [TMDB 계정 설정 → API](https://www.themoviedb.org/settings/api)에서 본인 프로젝트의 용도에 맞는 API를 신청합니다. [비상업적 사용과 출처 표시 요건](https://developer.themoviedb.org/docs/faq)을 확인하세요.
+2. Plex Web의 **설정 → 서버 → 에이전트 → TV 프로그램 → Daum + TMDB**에서 톱니바퀴를 엽니다.
+3. **TMDB API Read Access Token**에 [읽기 액세스 토큰](https://developer.themoviedb.org/docs/authentication-application)을 붙여 넣고 저장합니다. 짧은 API Key나 계정 비밀번호는 이 입력란에 쓰지 않습니다. 인증 정보는 Plex 서버에만 입력하세요. 화면에서는 가려지지만 Plex 환경설정 XML에 평문으로 저장됩니다.
+4. 미연결 작품에는 일치 항목 수정을, 기존 작품에는 필요한 작품만 메타데이터 새로 고침을 실행합니다. 한국어 줄거리와 포스터가 없는 경우 보완합니다. 회차는 시즌과 회차 번호가 맞는 로컬 영상만 처리하며 다음에서 이미 얻은 정보를 유지합니다.
+
+### 다음을 다시 확인하는 시점
+
+**TMDB 연결 작품의 다음 자동 재검색 간격(일)**의 기본값은 **7일**입니다. 1·3·7·14·30일 중 선택할 수 있습니다. 서버 설정에 표시되는 단위는 일입니다.
+
+- 새 회차 추가 등으로 에이전트가 호출되면 마지막 확인 후 설정한 기간이 지났는지 검사합니다. 별도 예약 작업을 실행하지 않습니다. 완결작은 직접 메타데이터를 새로 고쳐 확인할 수 있습니다.
+- 작품별로 다음 ID와 조회 시각을 Plex에 저장합니다. 기간 중에도 이미 확인한 다음 ID로 내용을 가져오고, 회차 정보는 계속 보완합니다. 수동 강제 새로 고침은 간격에 관계없이 즉시 검색합니다.
+- 처음 TMDB로 등록했어도 정규화한 제목과 첫 방영 연도가 모두 맞는 다음 후보가 하나이면 다음의 정보를 우선합니다. Plex의 기존 GUID는 유지합니다. 동점이거나 일시적으로 정보를 읽지 못하면 확인된 연결을 보존합니다.
+- 기존 다음 작품을 TMDB로 보완할 때는 첫 방영 연도와 작품명이 일치해야 합니다. 다음 작품이 여러 시즌으로 나뉘거나 회차 번호가 날짜 형식이면 서로 다른 회차가 섞이지 않도록 보완을 건너뜁니다.
+
+개발용 검증 명령은 `python3 -B -m unittest discover -s tests`입니다. 테스트는 네트워크나 실제 토큰을 사용하지 않습니다.
+
+[![TMDB](https://www.themoviedb.org/assets/v4/logos/v2/blue_short-8e7b30f73a4020692ccca9c88bafe5dcb6f8a62a4c6bc55cd9ba82bb2cd95f6c.svg)](https://www.themoviedb.org/)
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+TheTVDB v4 키 신청 (개발자용)
+==============
+
+다음과 TMDB 조합에 TheTVDB 키는 필요 없습니다. 기존 TVDB ID 덮어쓰기 옵션은 자막 연동을 위한 ID 변환입니다. 아래 절차는 TheTVDB 보조 검색을 개발할 때 사용합니다. 현재 번들에는 v4 인증 입력란이 없습니다.
+
+1. [TheTVDB에 로그인](https://thetvdb.com/auth/login)하고 계정 메뉴에서 **Dashboard → Account → API Keys**를 엽니다.
+2. **Developers → Create a v4 API Key**를 선택합니다. 메뉴가 다르면 [공식 신청 페이지](https://thetvdb.com/api-information/signup)를 엽니다.
+3. 프로젝트명, 연락처, 수익 구간, 사용 목적, 예상 이용자와 출처 표시 방법을 실제 용도에 맞게 작성합니다. 개인 포크를 개발 중이면 비상업적 개인 테스트와 공개 배포 계획을 구분해 설명합니다.
+4. [라이선스 조건](https://thetvdb.com/api-information)을 확인합니다. **End-User Subscriptions**는 프로젝트 키와 사용자별 구독 PIN을 함께 사용합니다. **Negotiated Contract**는 승인 후 계약 조건에 따라 사용합니다. [프로젝트 키 신청 화면](https://thetvdb.com/api-information/signup)에서 실제 프로젝트 연 매출이 5만 달러 미만이면 **Less than $50k per year**를 선택합니다. 무료 등급에는 출처 표시 의무가 있습니다. 프로젝트용 무료 등급과 구독자 PIN 발급은 별개입니다.
+5. 신청 후 **API Keys**에서 승인 상태를 확인합니다. 키와 PIN은 공개 저장소, 로그, 이슈, 스크린샷에 넣지 마세요.
+
+[공식 v4 키 발급 지침](https://support.thetvdb.com/kb/faq.php?id=81)에 따르면 프로젝트 운영자가 키를 신청합니다. 기존 번들을 설치해서 쓰는 일반 사용자에게는 프로젝트 키를 개별 발급하지 않습니다.
 
 설정
 ==============

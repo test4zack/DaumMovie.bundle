@@ -1,4 +1,6 @@
 {
+  "Daum recheck interval for TMDB shows (days)": "TMDB 연결 작품의 다음 자동 재검색 간격(일)",
+  "TMDB API Read Access Token (optional, TV fallback)": "TMDB API Read Access Token (선택, 드라마 보조 검색)",
   "Maximum Number of Posters": "최대 포스터 개수",
   "Maximum Number of Arts": "최대 배경화면 개수",
   "Override metadata id for Movie": "영화 ID 덮어쓰기",
