@@ -46,6 +46,67 @@ DAUM_CR_TO_MPAA_CR = {
     }
 }
 
+# 검색, 상세, 출연진, 회차 요청이 같은 제한을 공유한다.
+DAUM_LAST_REQUEST = {}
+DAUM_PAUSE_KEY = 'daum-pause-until'
+
+def daumRequestInterval():
+  try:
+    rate = float(Prefs['daum_requests_per_second'])
+    if rate == 0:
+      return 0
+    if 0 < rate <= 10:
+      return 1.0 / rate
+  except (ValueError, TypeError):
+    pass
+  return 2.0
+
+def daumRequest(url, **options):
+  interval = daumRequestInterval()
+  if not interval:
+    return fetchDaum(url, **options)
+  Thread.AcquireLock('daum-request')
+  try:
+    now = time.time()
+    elapsed = now - DAUM_LAST_REQUEST.get('start', 0)
+    if 0 <= elapsed < interval:
+      Thread.Sleep(interval - elapsed)
+    DAUM_LAST_REQUEST['start'] = time.time()
+    return fetchDaum(url, **options)
+  finally:
+    Thread.ReleaseLock('daum-request')
+
+def fetchDaum(url, **options):
+  if time.time() < (Dict[DAUM_PAUSE_KEY] or 0):
+    raise Exception('Daum request paused')
+  try:
+    response = HTTP.Request(url, immediate=True, timeout=15, **options)
+    content = response.content
+  except Ex.HTTPError as error:
+    if error.code in (403, 429, 503):
+      pause = 900
+      try:
+        pause = max(pause, int(error.headers.get('Retry-After', 0)))
+      except Exception:
+        pass
+      Dict[DAUM_PAUSE_KEY] = time.time() + pause
+      Log.Warn('Daum HTTP %d: paused for %d seconds' % (error.code, pause))
+    raise
+  if 'captcha.search.daum.net/show' in content[:4096]:
+    Dict[DAUM_PAUSE_KEY] = time.time() + 900
+    Log.Warn('Daum verification page: paused for 900 seconds')
+    raise Exception('Daum verification page')
+  return response
+
+def daumHTML(url):
+  return HTML.ElementFromString(daumRequest(url).content)
+
+def daumImage(url):
+  host = urlparse.urlsplit(url).hostname or ''
+  if host.endswith('.daumcdn.net') or host.endswith('.kakaocdn.net'):
+    return daumRequest(url.replace('http://', 'https://'), cacheTime=0)
+  return HTTP.Request(url, cacheTime=0)
+
 def Start():
   HTTP.CacheTime = CACHE_1HOUR * 12
   HTTP.Headers['Accept'] = 'text/html, application/json'
@@ -77,7 +138,7 @@ def downloadImage(url, fetchContent=True):
   return result
 
 def originalImageUrlFromCdnUrl(url):
-  if 'daumcdn.net' in url or 'kakaocdn.net' in url:
+  if 'fname=' in url and ('daumcdn.net' in url or 'kakaocdn.net' in url):
     url = urllib.unquote(Regex('fname=(.*)').search(url).group(1))
 
   if url.startswith('//'):
@@ -108,7 +169,7 @@ def searchDaumMovie(results, media, lang):
     Log.Debug("search: %s %s" %(media_name, media.year))
     try:
       # https://search.daum.net/search?w=tot&q=서울의%20봄&rtmaxcoll=EM1
-      html = HTML.ElementFromURL(DAUM_MOVIE_SRCH % urllib.quote(media_name.encode('utf8')), sleep=0.5)
+      html = daumHTML(DAUM_MOVIE_SRCH % urllib.quote(media_name.encode('utf8')))
       for em1Coll in html.xpath('//div[@id="em1Coll"]'):
         ctitle = em1Coll.xpath('.//div[@class="area_tit"]//a')[0]
         try:
@@ -128,7 +189,7 @@ def searchDaumMovie(results, media, lang):
 
         # 영화검색 > 시리즈
         for series_a in em1Coll.xpath(u'.//a[.="시리즈"]'):
-          page = HTTP.Request(urlparse.urljoin(DAUM_MOVIE_SRCH, series_a.get('href'))).content
+          page = daumRequest(urlparse.urljoin(DAUM_MOVIE_SRCH, series_a.get('href'))).content
           for series in JSON.ObjectFromString(Regex(r'const RAW_SERIES = (\[{.*?}\]); ').search(page).group(1)):
             items.append({
               'id': str(series['movieId']),
@@ -206,11 +267,11 @@ def tvIdentity(media):
 def daumTVCandidates(media_name, daum_id=None):
   query = urllib.quote(media_name.encode('utf8'))
   url = DAUM_TV_DETAIL % (query, daum_id) if daum_id else DAUM_TV_SRCH % query
-  html = HTML.ElementFromURL(url)
+  html = daumHTML(url)
   for script in html.xpath('//script[starts-with(.," location.replace")]'):
     try:
       loc = Regex(r'location.replace\("(.*?)"\)').search(script.text).group(1)
-      html = HTML.ElementFromURL('https://search.daum.net' + loc)
+      html = daumHTML('https://search.daum.net' + loc)
     except: pass
 
   try:
@@ -242,7 +303,7 @@ def daumTVCandidates(media_name, daum_id=None):
   # 낭만닥터 김사부 (2016)
   series_a = tvp.xpath(u'//div[@class="c-section-tab"]//li/a[.="시리즈"]')
   if series_a:
-    html = HTML.ElementFromURL('https://search.daum.net/search%s' % series_a[0].get('href'))
+    html = daumHTML('https://search.daum.net/search%s' % series_a[0].get('href'))
     for li in html.xpath('//div[@id="tvpColl"]//div[@class="cont_pannel cont_clip"]//li'):
       a = li.xpath('.//div[@class="item-title"]//a')[0]
       id = Regex(r'spId=(\d+)').search(a.get('href')).group(1)
@@ -497,7 +558,7 @@ def searchDaumTV(results, media, lang, manual=False):
 def tvFilmCard(title, film_id=None):
   query = urllib.quote(title.encode('utf8'))
   url = DAUM_MOVIE_DETAIL % (query, film_id, 'movie-info') if film_id else DAUM_MOVIE_SRCH % query
-  detail = HTML.ElementFromURL(url)
+  detail = daumHTML(url)
   card = detail.xpath('//div[@id="em1Coll"]/div[@class="card_comp"]')[0]
   link = card.xpath('.//div[@class="area_tit"]//a')[0].get('href')
   params = urlparse.parse_qs(urlparse.urlsplit(link.encode('utf8')).query)
@@ -521,7 +582,7 @@ def updateTVFromFilm(metadata, media):
     poster_url = originalImageUrlFromCdnUrl(poster_url)
     if poster_url not in metadata.posters:
       try:
-        metadata.posters[poster_url] = Proxy.Preview(HTTP.Request(poster_url, cacheTime=0), sort_order=len(metadata.posters) + 1)
+        metadata.posters[poster_url] = Proxy.Preview(daumImage(poster_url), sort_order=len(metadata.posters) + 1)
       except: pass
 
 
@@ -530,7 +591,7 @@ def updateDaumMovie(metadata, media):
   try:
     # 영화검색 > 정보
     # https://search.daum.net/search?w=cin&q=왕과%20사는%20남자&coll=movie-main&spId=187396&spt=movie-info&DA=EM1&rtmaxcoll=EM1
-    detail = HTML.ElementFromURL(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-info'))
+    detail = daumHTML(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-info'))
 
     card = detail.xpath('//div[@id="em1Coll"]/div[@class="card_comp"]')[0]
 
@@ -567,7 +628,7 @@ def updateDaumMovie(metadata, media):
       poster_url = originalImageUrlFromCdnUrl(poster_url)
       if poster_url not in metadata.posters:
         try:
-          metadata.posters[poster_url] = Proxy.Preview(HTTP.Request(poster_url, cacheTime=0), sort_order=len(metadata.posters) + 1)
+          metadata.posters[poster_url] = Proxy.Preview(daumImage(poster_url), sort_order=len(metadata.posters) + 1)
         except: pass
 
     # 개봉, 재개봉: 2016.08.24.
@@ -603,7 +664,7 @@ def updateDaumMovie(metadata, media):
   roles = list()
 
   # 영화검색 > 출연/제작
-  page = HTTP.Request(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-casting')).content
+  page = daumRequest(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-casting')).content
 
   for row in JSON.ObjectFromString(Regex(r'const RAW_CASTS = (\[.*?\]); ').search(page).group(1)):
     for item in row['casts']:
@@ -674,7 +735,7 @@ def updateDaumMovie(metadata, media):
         meta_role.photo = role['photo']
 
   # 영화검색 > 포토
-  detail = HTML.ElementFromURL(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-photo'))
+  detail = daumHTML(DAUM_MOVIE_DETAIL % (urllib.quote(media.title.encode('utf8')), metadata.id, 'movie-photo'))
 
   for card in detail.xpath('//div[@id="em1Coll"]//div[@class="cont_photo"]'):
     tit = card.xpath('./div[@class="c-tit-section"]/h3')[0].text
@@ -722,54 +783,45 @@ def updateDaumTV(metadata, media, daum_id=None):
           meta_writer.photo = writer['photo']
 
   # (1) from detail page
+  html = daumHTML(DAUM_TV_DETAIL % (urllib.quote(media.title.encode('utf8')), daum_id or metadata.id))
+  if not html.xpath('//div[@id="tvpColl"]'):
+    Log.Warn('Daum TV card missing for %s' % metadata.id)
+    return False
   try:
-    html = HTML.ElementFromURL(DAUM_TV_DETAIL % (urllib.quote(media.title.encode('utf8')), daum_id or metadata.id))
-    if daum_id and not html.xpath('//div[@id="tvpColl"]'):
-      return False
-    #metadata.title = html.xpath('//div[@class="tit_program"]/strong')[0].text
     metadata.title = media.title
     metadata.title_sort = unicodedata.normalize('NFD' if Prefs['use_title_decomposition'] else 'NFC', metadata.title)
     metadata.original_title = ''
     metadata.rating = None
 
-    metadata.genres.clear()
+    studio = html.xpath(u'//dt[.="편성"]/following-sibling::dd//a')
+    if studio and studio[0].text:
+      metadata.studio = studio[0].text.strip()
+    summaries = html.xpath(u'//dt[.="소개"]/following-sibling::dd//p[contains(@class,"desc_story")]')
+    if summaries and summaries[0].text:
+      metadata.summary = summaries[0].text.strip()
+  except Exception:
+    Log.Debug(traceback.format_exc())
 
-    # 예능 | 14부작 | 24.11.15. ~ 25.01.17. | 완결
-    # 예능 | 22.06.06. ~
-    # 드라마 | 7부작 | 24.12.26. | 완결
-    # 8부작 | 25.01.24. | 완결
-    # 미국드라마 | 25부작 | 94.09.19. ~ 95.05.18. | 완결
-    txt_infos = ' | '.join(html.xpath('//div[@class="area_tit"]/div[@class="sub_header"]//span[@class="txt_info"]//text()'))
-    genre, eps, oaa = Regex(u'^(?:(예능|드라마|미국드라마) \| )?(?:(\d+)부작 \| )?(\d{2}\.\d{2}\.\d{2}\.)[ ~\d.]*(?: \| (완결))?$').search(txt_infos).group(1, 2, 3)
-    if genre:
-      metadata.genres.add(genre)
-    metadata.originally_available_at = Datetime.ParseDate(oaa, '%y.%m.%d.').date()
-
-    # txt_infos = html.xpath('//div[@class="area_tit"]/div[@class="sub_header"]//span[@class="txt_info"]')
-    # for idx, txt_info in enumerate(txt_infos):
-    #   a = txt_info.xpath('./a')
-    #   if a:
-    #     metadata.genres.add(a[0].text)   # 드라마 or 예능
-    #   else:
-    #     match = Regex('^(\d{2}\.\d{2}\.\d{2}\.)').search(txt_info.xpath('./span')[0].text)
-    #     if match:
-    #       metadata.originally_available_at = Datetime.ParseDate(match.group(1), '%y.%m.%d.').date()
-
-    metadata.studio = html.xpath(u'//dt[.="편성"]/following-sibling::dd//a')[0].text
-    metadata.summary = html.xpath(u'//dt[.="소개"]/following-sibling::dd//p[contains(@class,"desc_story")]')[0].text.strip()
-
-    # https://search1.kakaocdn.net/thumb/C208x290.q85/?fname=http%3A%2F%2Ft1.daumcdn.net%2Fcontentshub%2Fsdb%2Fe1369dc1d18bb3ec780a942ef9b3c81eda47065fd64c8f7162ce302420366d30
-    #   http://t1.daumcdn.net/contentshub/sdb/e1369dc1d18bb3ec780a942ef9b3c81eda47065fd64c8f7162ce302420366d30
+  try:
     poster_url = html.xpath('//div[contains(@class,"cont_pannel")]//div[@class="item-thumb"]//img/@data-original-src')
     if poster_url:
       poster_url = originalImageUrlFromCdnUrl(poster_url[0])
       if poster_url not in metadata.posters:
-        try:
-          metadata.posters[poster_url] = Proxy.Preview(HTTP.Request(poster_url, cacheTime=0), sort_order=len(metadata.posters) + 1)
-        except: pass
-  except Exception as e:
-    Log.Debug(repr(e))
-    pass
+        metadata.posters[poster_url] = Proxy.Preview(daumImage(poster_url), sort_order=len(metadata.posters) + 1)
+  except Exception:
+    Log.Warn('Daum poster unavailable for %s' % metadata.id)
+
+  try:
+    txt_infos = ' | '.join(html.xpath('//div[@class="area_tit"]/div[@class="sub_header"]//span[@class="txt_info"]//text()'))
+    match = Regex(u'^(?:(예능|드라마|미국드라마) \| )?(?:(\d+)부작 \| )?(\d{2}\.\d{2}\.\d{2}\.)[ ~\d.]*(?: \| (완결))?$').search(txt_infos)
+    if match:
+      genre, eps, oaa = match.group(1, 2, 3)
+      if genre:
+        metadata.genres.clear()
+        metadata.genres.add(genre)
+      metadata.originally_available_at = Datetime.ParseDate(oaa, '%y.%m.%d.').date()
+  except Exception:
+    Log.Debug(traceback.format_exc())
 
   # (2) cast crew
   directors = list()
@@ -781,7 +833,7 @@ def updateDaumTV(metadata, media, daum_id=None):
   cast_a = html.xpath(u'//div[@class="c-section-tab"]//li/a[.="출연"]')
   if cast_a:
     # https://search.daum.net/search?w=tv&q=%EC%97%B0%EC%9D%B8%20%EC%B6%9C%EC%97%B0%EC%A7%84&coll=tv-main&spId=94848&spt=tv-casting&DA=TVP&rtmaxcoll=TVP
-    page = HTML.ElementFromURL('https://search.daum.net/search%s' % cast_a[0].get('href'), cacheTime=0)
+    page = daumHTML('https://search.daum.net/search%s' % cast_a[0].get('href'))
     for li in page.xpath(u'//div[@id="tvpColl"]//div[@class="cont_pannel cont_cast"]//div[@data-tab="제작"]//li'):
       try:
         role = li.xpath('.//div[@class="item-contents"]/span')[0].text.strip()
@@ -813,7 +865,7 @@ def updateDaumTV(metadata, media, daum_id=None):
 
       # ER 시즌 1, 연인 (2023)
       while True:
-        qsearch2 = JSON.ObjectFromURL('https://search.daum.net/qsearch2?' + urllib.urlencode(qsearch), headers={'Cookie': 'uvkey=%s' % qsearch['uk']})
+        qsearch2 = JSON.ObjectFromString(daumRequest('https://search.daum.net/qsearch2?' + urllib.urlencode(qsearch), headers={'Cookie': 'uvkey=%s' % qsearch['uk']}).content)
         page = HTML.ElementFromString(qsearch2['RESULT'])
         lis.extend(page.xpath('.//li'))
         if qsearch2['RESULT_DATA']['isEnd']: 
@@ -1396,7 +1448,7 @@ def updateDaumTV(metadata, media, daum_id=None):
       if not episode_href:
         break
 
-      page = HTML.ElementFromURL('https://search.daum.net/search%s' % episode_href[0], sleep=0.5)
+      page = daumHTML('https://search.daum.net/search%s' % episode_href[0])
       try:
         # 2023.08.04.금
         episode_date = Datetime.ParseDate(page.xpath(u'//span[text()="방영일"]/following-sibling::text()')[0][0:-1]).date()
@@ -1428,6 +1480,68 @@ def updateDaumTV(metadata, media, daum_id=None):
   #   #     metadata.original_title = match.group(1).strip()
 
 ####################################################################################################
+# Plex packs each request's cookies into the next local agent call.
+# Keep provider cookies during the operation, then discard them before serialization.
+def withTransientCookies(callback, *args):
+  try:
+    return callback(*args)
+  finally:
+    try:
+      HTTP.ClearCookies()
+    except Exception:
+      Log.Warn('Could not clear agent HTTP cookies')
+
+
+def updateMovieMetadata(metadata, media, lang):
+  Log.Info("in update ID = %s" % metadata.id)
+  updateDaumMovie(metadata, media)
+
+  # override metadata ID
+  if Prefs['override_movie_id'] != 'None':
+    title = metadata.original_title if metadata.original_title else metadata.title
+    if Prefs['override_movie_id'] == 'IMDB':
+      url = IMDB_TITLE_SRCH % urllib.quote_plus("%s %d" % (title.encode('utf-8'), metadata.year))
+      page = HTTP.Request( url ).content
+      match = RE_IMDB_ID.search(page)
+      if match:
+        metadata.id = match.group(1)
+        Log.Info("override with IMDB ID, %s" % metadata.id)
+
+def updateTVMetadata(metadata, media, lang, force, periodic):
+  Log.Info("in update ID = %s" % metadata.id)
+  from_tmdb = metadata.id.startswith('tmdb-')
+  daum_primary = not from_tmdb
+  record = None
+  try:
+    if from_tmdb:
+      # Plex GUID는 유지하고, 처음 연결한 제공자와 관계없이 다음을 우선한다.
+      tmdb_id = metadata.id[5:]
+      record = tmdbSeries(tmdb_id)
+      daum_id = daumForTmdbTV(media, tmdb_id, record, force and not periodic)
+      if daum_id:
+        daum_primary = updateDaumTV(metadata, media, daum_id) is not False
+    else:
+      updateDaumTV(metadata, media)
+  except Exception:
+    Log.Debug(traceback.format_exc())
+  try:
+    fillTmdbTV(metadata, media, record, daum_primary)
+  except Exception:
+    Log.Warn('Could not apply TMDB metadata')
+  if from_tmdb:
+    return
+
+  # override metadata ID
+  if Prefs['override_tv_id'] != 'None':
+    title = metadata.original_title if metadata.original_title else metadata.title
+    if Prefs['override_tv_id'] == 'TVDB':
+      url = TVDB_TITLE_SRCH % urllib.quote_plus(title.encode('utf-8'))
+      xml = XML.ElementFromURL( url )
+      node = xml.xpath('/Data/Series/seriesid')
+      if node:
+        metadata.id = node[0].text
+        Log.Info("override with TVDB ID, %s" % metadata.id)
+
 class DaumMovieAgent(Agent.Movies):
   name = "Daum + TMDB"
   languages = [Locale.Language.Korean]
@@ -1435,22 +1549,10 @@ class DaumMovieAgent(Agent.Movies):
   accepts_from = ['com.plexapp.agents.localmedia']
 
   def search(self, results, media, lang, manual=False):
-    return searchDaumMovie(results, media, lang)
+    return withTransientCookies(searchDaumMovie, results, media, lang)
 
   def update(self, metadata, media, lang):
-    Log.Info("in update ID = %s" % metadata.id)
-    updateDaumMovie(metadata, media)
-
-    # override metadata ID
-    if Prefs['override_movie_id'] != 'None':
-      title = metadata.original_title if metadata.original_title else metadata.title
-      if Prefs['override_movie_id'] == 'IMDB':
-        url = IMDB_TITLE_SRCH % urllib.quote_plus("%s %d" % (title.encode('utf-8'), metadata.year))
-        page = HTTP.Request( url ).content
-        match = RE_IMDB_ID.search(page)
-        if match:
-          metadata.id = match.group(1)
-          Log.Info("override with IMDB ID, %s" % metadata.id)
+    return withTransientCookies(updateMovieMetadata, metadata, media, lang)
 
 class DaumMovieTvAgent(Agent.TV_Shows):
   name = "Daum + TMDB"
@@ -1459,39 +1561,7 @@ class DaumMovieTvAgent(Agent.TV_Shows):
   accepts_from = ['com.plexapp.agents.localmedia']
 
   def search(self, results, media, lang, manual=False):
-    return searchDaumTV(results, media, lang, manual)
+    return withTransientCookies(searchDaumTV, results, media, lang, manual)
 
   def update(self, metadata, media, lang, force=False, periodic=False):
-    Log.Info("in update ID = %s" % metadata.id)
-    from_tmdb = metadata.id.startswith('tmdb-')
-    daum_primary = not from_tmdb
-    record = None
-    try:
-      if from_tmdb:
-        # Plex GUID는 유지하고, 처음 연결한 제공자와 관계없이 다음을 우선한다.
-        tmdb_id = metadata.id[5:]
-        record = tmdbSeries(tmdb_id)
-        daum_id = daumForTmdbTV(media, tmdb_id, record, force and not periodic)
-        if daum_id:
-          daum_primary = updateDaumTV(metadata, media, daum_id) is not False
-      else:
-        updateDaumTV(metadata, media)
-    except Exception:
-      Log.Debug(traceback.format_exc())
-    try:
-      fillTmdbTV(metadata, media, record, daum_primary)
-    except Exception:
-      Log.Warn('Could not apply TMDB metadata')
-    if from_tmdb:
-      return
-
-    # override metadata ID
-    if Prefs['override_tv_id'] != 'None':
-      title = metadata.original_title if metadata.original_title else metadata.title
-      if Prefs['override_tv_id'] == 'TVDB':
-        url = TVDB_TITLE_SRCH % urllib.quote_plus(title.encode('utf-8'))
-        xml = XML.ElementFromURL( url )
-        node = xml.xpath('/Data/Series/seriesid')
-        if node:
-          metadata.id = node[0].text
-          Log.Info("override with TVDB ID, %s" % metadata.id)
+    return withTransientCookies(updateTVMetadata, metadata, media, lang, force, periodic)

@@ -15,6 +15,12 @@
     "default": "7"
   },
   {
+    "id": "daum_requests_per_second",
+    "label": "Daum requests per second (0 = unlimited, default 0.5)",
+    "type": "text",
+    "default": "0.5"
+  },
+  {
     "id": "max_num_posters",
     "label": "Maximum Number of Posters",
     "type": "enum",
