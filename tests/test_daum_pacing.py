@@ -3,7 +3,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 import re
 import traceback
 import unicodedata
@@ -25,11 +25,11 @@ class DaumPacing(TestCase):
             Prefs={self.rate["id"]: self.rate["default"]},
             time=SimpleNamespace(time=lambda: self.now),
             Thread=self.thread,
-            HTTP=SimpleNamespace(Request=self.fetch, ClearCookies=Mock()),
+            HTTP=SimpleNamespace(Request=self.fetch),
             Ex=SimpleNamespace(HTTPError=IOError),
             Log=Mock(),
         )
-        exec(source[source.index("def withTransientCookies("):source.index("def daumHTML(")], self.scope)
+        exec(source[source.index("DAUM_LAST_REQUEST ="):source.index("def daumHTML(")], self.scope)
         self.request = self.scope["daumRequest"]
 
     def sleep(self, delay):
@@ -54,7 +54,7 @@ class DaumPacing(TestCase):
         self.request('details')
         self.assertEqual(self.starts, [10000, 10000])
         self.thread.Sleep.assert_not_called()
-        self.assertNotIn(call("daum-request"), self.thread.AcquireLock.call_args_list)
+        self.thread.AcquireLock.assert_not_called()
 
     def test_server_backoff_takes_precedence_over_zero(self):
         error = IOError()
@@ -63,7 +63,7 @@ class DaumPacing(TestCase):
         self.scope['HTTP'].Request = Mock(side_effect=error)
         with self.assertRaises(IOError):
             self.request('search')
-        self.assertIn(call("daum-request"), self.thread.ReleaseLock.call_args_list)
+        self.thread.ReleaseLock.assert_called_once()
         self.scope['Prefs'][self.rate['id']] = '0'
         self.now += 1200
         with self.assertRaisesRegex(Exception, 'paused'):

@@ -46,32 +46,6 @@ DAUM_CR_TO_MPAA_CR = {
     }
 }
 
-# Clear the current request's cookie jar before the framework serializes it.
-# Also run at the agent boundary for exceptions and callbacks with no HTTP work.
-def withTransientCookies(callback, *args, **options):
-  try:
-    return callback(*args, **options)
-  finally:
-    # Plex removes a shared cookie file even for a request-local cookie jar.
-    # Only synchronize that file operation, never the network fetch or parsing.
-    Thread.AcquireLock('cookie-cleanup')
-    try:
-      HTTP.ClearCookies()
-    except OSError as error:
-      # Plex clears the in-memory jar first. An absent backing file is already clean.
-      if error.errno != 2:
-        Log.Warn('Cookie cleanup failed (OS error %s)' % error.errno)
-    except Exception:
-      Log.Warn('Could not clear agent HTTP cookies')
-    finally:
-      Thread.ReleaseLock('cookie-cleanup')
-
-
-def httpRequest(url, **options):
-  # A lazy request could set cookies after cleanup, when Proxy.Preview reads it.
-  return withTransientCookies(HTTP.Request, url, immediate=True, **options)
-
-
 # 검색, 상세, 출연진, 회차 요청이 같은 제한을 공유한다.
 DAUM_LAST_REQUEST = {}
 DAUM_PAUSE_KEY = 'daum-pause-until'
@@ -106,7 +80,7 @@ def fetchDaum(url, **options):
   if time.time() < (Dict[DAUM_PAUSE_KEY] or 0):
     raise Exception('Daum request paused')
   try:
-    response = httpRequest(url, timeout=15, **options)
+    response = HTTP.Request(url, immediate=True, timeout=15, **options)
     content = response.content
   except Ex.HTTPError as error:
     if error.code in (403, 429, 503):
@@ -131,7 +105,7 @@ def daumImage(url):
   host = urlparse.urlsplit(url).hostname or ''
   if host.endswith('.daumcdn.net') or host.endswith('.kakaocdn.net'):
     return daumRequest(url.replace('http://', 'https://'), cacheTime=0)
-  return httpRequest(url, cacheTime=0)
+  return HTTP.Request(url, cacheTime=0)
 
 def Start():
   HTTP.CacheTime = CACHE_1HOUR * 12
@@ -147,7 +121,7 @@ def downloadImage(url, fetchContent=True):
     url = url.replace('http://', 'https://')
 
   try:
-    result = httpRequest(url, timeout=60, cacheTime=0)
+    result = HTTP.Request(url, timeout=60, cacheTime=0, immediate=fetchContent)
   except Ex.HTTPError as e:
     Log('HTTPError %s: %s' % (e.code, e.message))
     return None
@@ -367,7 +341,7 @@ def tmdbRequest(path):
     Log.Warn('Invalid TMDB read token format')
     return None
   try:
-    return withTransientCookies(JSON.ObjectFromURL, 'https://api.themoviedb.org/3/' + path,
+    return JSON.ObjectFromURL('https://api.themoviedb.org/3/' + path,
                               headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json'},
                               cacheTime=0, timeout=10, follow_redirects=False)
   except Exception:
@@ -399,7 +373,7 @@ def tmdbPoster(metadata, item):
   path = item.get('poster_path')
   if not metadata.posters and path and Regex(r'^/[A-Za-z0-9_-]+[.]jpg$').match(path):
     url = 'https://image.tmdb.org/t/p/w500' + path
-    metadata.posters[url] = Proxy.Preview(httpRequest(url), sort_order=1)
+    metadata.posters[url] = Proxy.Preview(HTTP.Request(url), sort_order=1)
 
 def tmdbSeries(tmdb_id):
   if not tmdb_id or not tmdb_id.isdigit():
@@ -770,12 +744,12 @@ def updateDaumMovie(metadata, media):
       if tit == '스틸':
         if src not in metadata.art:
           try:
-            metadata.art[src] = Proxy.Preview(httpRequest(src, cacheTime=0, sleep=0.5), sort_order=len(metadata.art) + 1)
+            metadata.art[src] = Proxy.Preview(HTTP.Request(src, cacheTime=0, sleep=0.5), sort_order=len(metadata.art) + 1)
           except: pass
       elif tit == '포스터':
         if src not in metadata.posters:
           try:
-            metadata.posters[src] = Proxy.Preview(httpRequest(src, cacheTime=0, sleep=0.5), sort_order=len(metadata.posters) + 1)
+            metadata.posters[src] = Proxy.Preview(HTTP.Request(src, cacheTime=0, sleep=0.5), sort_order=len(metadata.posters) + 1)
           except: pass
 
   Log.Debug('Total %d posters, %d artworks' %(len(metadata.posters), len(metadata.art)))
@@ -932,17 +906,17 @@ def updateDaumTV(metadata, media, daum_id=None):
       # 프로그램 홈
       # https://program.imbc.com/mydearest
       # https://program.imbc.com/MotelCalifornia
-      page = httpRequest(home[0]).content
+      page = HTTP.Request(home[0]).content
       bid = Regex(r'var bid = (\d+)').search(page).group(1)
 
       # https://control.imbc.com/Progarm/Menu?callback=ProgramSetMenu_1006641100000100000_P&bid=1006641100000100000&device=P
       # https://control.imbc.com/Progarm/Menu?bid=1006641100000100000&device=P
-      res = withTransientCookies(JSON.ObjectFromURL, 'https://control.imbc.com/Progarm/Menu?bid=%s&device=P' % bid)
+      res = JSON.ObjectFromURL('https://control.imbc.com/Progarm/Menu?bid=%s&device=P' % bid)
       try:
         poster_menu = (m for m in res['List'] if m['Menuname1'] == '포스터').next()
         # Log(poster_menu['Keyword'])
         for pg in range(10):
-          page = withTransientCookies(HTML.ElementFromURL, 'https://imbbs.imbc.com/v2/list.aspx?bid=%s&page=%s&list_use=1&sk=&sv=' % (poster_menu['Keyword'], pg + 1))
+          page = HTML.ElementFromURL('https://imbbs.imbc.com/v2/list.aspx?bid=%s&page=%s&list_use=1&sk=&sv=' % (poster_menu['Keyword'], pg + 1))
           # Paging(15, 2, 12, 10, 1, "")
           # Paging(15, 2, 12, 10, 2, "")
           imgs = page.xpath('//table[@class="board_table type_photo"]//img/@src')
@@ -951,7 +925,7 @@ def updateDaumTV(metadata, media, daum_id=None):
           for img in [ 'https:' + img if img.startswith('//') else img for img in imgs ]:
             if img not in metadata.posters:
               try:
-                metadata.posters[img] = Proxy.Preview(httpRequest(img, headers={ 'Accept': 'image/jpeg' }, cacheTime=0), sort_order=len(metadata.posters) + 1)
+                metadata.posters[img] = Proxy.Preview(HTTP.Request(img, headers={ 'Accept': 'image/jpeg' }, cacheTime=0), sort_order=len(metadata.posters) + 1)
               except: pass
       except StopIteration:
         Log.Debug('No poster menu')
@@ -986,11 +960,11 @@ def updateDaumTV(metadata, media, daum_id=None):
       try:
         # http://www.imbc.com/broad/tv/drama/forensic/vod/
         if 'www.imbc.com' in replay_url:
-          page = withTransientCookies(HTML.ElementFromURL, replay_url)
+          page = HTML.ElementFromURL(replay_url)
           bid = Regex('var progCode = "(\d+)";').search(page.xpath('//script[contains(.,"var progCode = ")]/text()')[0]).group(1)
         elif 'playvod.imbc.com/Vod/' in replay_url:
           # http://playvod.imbc.com/Vod/VodPlay?broadcastId=1005032100002100000 (ContentId)
-          page = withTransientCookies(HTML.ElementFromURL, replay_url)
+          page = HTML.ElementFromURL(replay_url)
           bid = Regex('var programId = "(\d+)";').search(page.xpath('//script[contains(.,"var programId = ")]/text()')[0]).group(1)
         elif 'playvod.imbc.com/templete/' in replay_url:
           # https://playvod.imbc.com/templete/VodList?bid=1006311100000100000   (ProgramId)
@@ -1000,7 +974,7 @@ def updateDaumTV(metadata, media, daum_id=None):
 
         for page in range(1, 11):
           # https://playvod.imbc.com/api/ContentList_Templete?programId=1006311100000100000&orderBy=d&selectYear=0&curPage=1&pageSize=8&_=1707915741915
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://playvod.imbc.com/api/ContentList_Templete?programId=%s&orderBy=d&selectYear=0&curPage=%d&pageSize=%d&_=%d'
+          res = JSON.ObjectFromURL('https://playvod.imbc.com/api/ContentList_Templete?programId=%s&orderBy=d&selectYear=0&curPage=%d&pageSize=%d&_=%d'
             % ( bid, page, 100, time.time() ), sleep=0.5)
           # if len(res['ContList']) == 0:
           #   Log.Debug('*** no ContList')
@@ -1025,7 +999,7 @@ def updateDaumTV(metadata, media, daum_id=None):
                   episode.rating = None
                   try:
                     if Prefs['use_episode_thumbnail'] and cont['ContentImg'] not in episode.thumbs:
-                      episode.thumbs[cont['ContentImg']] = Proxy.Preview(httpRequest(cont['ContentImg'], cacheTime=0, sleep=0.5))
+                      episode.thumbs[cont['ContentImg']] = Proxy.Preview(HTTP.Request(cont['ContentImg'], cacheTime=0, sleep=0.5))
                   except: pass
             else:
               # Log.Debug('*** %s' % episode_num)
@@ -1037,7 +1011,7 @@ def updateDaumTV(metadata, media, daum_id=None):
                 episode.rating = None
                 try:
                   if Prefs['use_episode_thumbnail'] and cont['ContentImg'] not in episode.thumbs:
-                    episode.thumbs[cont['ContentImg']] = Proxy.Preview(httpRequest(cont['ContentImg'], cacheTime=0, sleep=0.5))
+                    episode.thumbs[cont['ContentImg']] = Proxy.Preview(HTTP.Request(cont['ContentImg'], cacheTime=0, sleep=0.5))
                 except: pass
 
           if len(res['ContList']) < 100: break
@@ -1055,16 +1029,16 @@ def updateDaumTV(metadata, media, daum_id=None):
         if 'allvod.sbs.co.kr/search' in replay_url:
           # (3) https://allvod.sbs.co.kr/search/22000010906/22000291095?type=program&time=30 (무료보기)
           media_id = Regex('search/(\d+)/(\d+)').search(replay_url).group(2)
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://static.apis.sbs.co.kr/allvod-api/media_sub/header/%s?type=program&jwt-token=' % media_id)
+          res = JSON.ObjectFromURL('https://static.apis.sbs.co.kr/allvod-api/media_sub/header/%s?type=program&jwt-token=' % media_id)
           replay_url = res['content']['hom_url'] # http://programs.sbs.co.kr/drama/30but17
 
         elif 'allvod.sbs.co.kr/allvod' in replay_url:
           # (2) http://allvod.sbs.co.kr/allvod/vodFreeProgramDetail.do?type=legend&pgmId=00000263249  # 발리에서 생긴일
           program_id = Regex('pgmId=(\d+)').search(replay_url).group(1)
           # https://static.apis.sbs.co.kr/allvod-api/media_sub/vod/00000263249?jwt-token=&page=1&sort=&free_yn=N&srs_id=&srs_year=
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://static.apis.sbs.co.kr/allvod-api/media_sub/vod/%s?jwt-token=&page=1&sort=&free_yn=N&srs_id=&srs_year=' % program_id)
+          res = JSON.ObjectFromURL('https://static.apis.sbs.co.kr/allvod-api/media_sub/vod/%s?jwt-token=&page=1&sort=&free_yn=N&srs_id=&srs_year=' % program_id)
           media_id = res['media']['items'][0]['mda_id']['items'][0]['id']
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://static.apis.sbs.co.kr/allvod-api/media_sub/header/%s?type=program&jwt-token=' % media_id)
+          res = JSON.ObjectFromURL('https://static.apis.sbs.co.kr/allvod-api/media_sub/header/%s?type=program&jwt-token=' % media_id)
           replay_url = res['content']['hom_url'] # http://programs.sbs.co.kr/drama/bali
 
         if 'programs.sbs.co.kr' not in replay_url:
@@ -1074,18 +1048,18 @@ def updateDaumTV(metadata, media, daum_id=None):
         program_cd = Regex('programs\.sbs\.co\.kr/(.+?)/([^/]+)').search(replay_url).group(2)
 
         # http://static.apis.sbs.co.kr/program-api/1.0/menu/jungle
-        menu = withTransientCookies(JSON.ObjectFromURL, 'http://static.apis.sbs.co.kr/program-api/1.0/menu/%s' % program_cd)
+        menu = JSON.ObjectFromURL('http://static.apis.sbs.co.kr/program-api/1.0/menu/%s' % program_cd)
 
         shareimg = menu['program']['shareimg'].replace('_w640_h360', '_ori')
         if shareimg.startswith('//'):
           shareimg = 'http:' + shareimg
         if shareimg not in metadata.art:
           try:
-            metadata.art[shareimg] = Proxy.Preview(httpRequest(shareimg, cacheTime=0), sort_order=len(metadata.art) + 1)
+            metadata.art[shareimg] = Proxy.Preview(HTTP.Request(shareimg, cacheTime=0), sort_order=len(metadata.art) + 1)
           except: pass
 
         # http://static.apis.sbs.co.kr/play-api/1.0/sbs_vodalls?...
-        vods = withTransientCookies(JSON.ObjectFromURL, 'http://static.apis.sbs.co.kr/play-api/1.0/sbs_vodalls?offset=%d&limit=%d&sort=new&search=&cliptype=&subcategory=&programid=%s&absolute_show=Y&mdadiv=01&viewcount=Y' %
+        vods = JSON.ObjectFromURL('http://static.apis.sbs.co.kr/play-api/1.0/sbs_vodalls?offset=%d&limit=%d&sort=new&search=&cliptype=&subcategory=&programid=%s&absolute_show=Y&mdadiv=01&viewcount=Y' %
             ( 0, 2000, menu['program']['fullprogramid'] ), max_size=JSON_MAX_SIZE)
         # if len(vods['list']) == 0:
         #   Log.Debug('*** no vods')  # 더솔져스
@@ -1127,7 +1101,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               episode.rating = None
               try:
                 if Prefs['use_episode_thumbnail'] and v['thumb']['medium'] not in episode.thumbs:
-                  episode.thumbs[v['thumb']['medium']] = Proxy.Preview(httpRequest(v['thumb']['medium'], cacheTime=0, sleep=0.5))
+                  episode.thumbs[v['thumb']['medium']] = Proxy.Preview(HTTP.Request(v['thumb']['medium'], cacheTime=0, sleep=0.5))
               except: pass
           else:
             episode_nums = []
@@ -1147,7 +1121,7 @@ def updateDaumTV(metadata, media, daum_id=None):
                 episode.rating = None
                 try:
                   if Prefs['use_episode_thumbnail'] and v['thumb']['medium'] not in episode.thumbs:
-                    episode.thumbs[v['thumb']['medium']] = Proxy.Preview(httpRequest(v['thumb']['medium'], cacheTime=0, sleep=0.5))
+                    episode.thumbs[v['thumb']['medium']] = Proxy.Preview(HTTP.Request(v['thumb']['medium'], cacheTime=0, sleep=0.5))
                 except: pass
 
         replay_extracted = True
@@ -1161,25 +1135,25 @@ def updateDaumTV(metadata, media, daum_id=None):
         source, sname, stype, smenu = Regex('program.kbs.co.kr/(.+?)/(.+?)/(.+?)/pc/list.html\?smenu=(.+)$').search(replay_url).group(1, 2, 3, 4)
 
         # http://pprogramapi.kbs.co.kr/api/v1/page?platform=P&smenu=c2cc5a&source=2tv&sname=enter&stype=gagcon&page_type=list
-        menu = withTransientCookies(JSON.ObjectFromURL, 'http://pprogramapi.kbs.co.kr/api/v1/page?platform=P&smenu=%s&source=%s&sname=%s&stype=%s&page_type=list' %
+        menu = JSON.ObjectFromURL('http://pprogramapi.kbs.co.kr/api/v1/page?platform=P&smenu=%s&source=%s&sname=%s&stype=%s&page_type=list' %
             ( smenu, source, sname, stype ))
 
         image_h = menu['data']['site']['meta']['image_h']
         if image_h and image_h not in metadata.posters:
           try:
-            metadata.posters[image_h] = Proxy.Preview(httpRequest(image_h, cacheTime=0), sort_order=len(metadata.posters) + 1)
+            metadata.posters[image_h] = Proxy.Preview(HTTP.Request(image_h, cacheTime=0), sort_order=len(metadata.posters) + 1)
           except: pass
 
         image_w = menu['data']['site']['meta']['image_w']
         if image_w and image_w not in metadata.art:
           try:
-            metadata.art[image_w] = Proxy.Preview(httpRequest(image_w, cacheTime=0), sort_order=len(metadata.art) + 1)
+            metadata.art[image_w] = Proxy.Preview(HTTP.Request(image_w, cacheTime=0), sort_order=len(metadata.art) + 1)
           except: pass
 
         page = 1
         while True:
           # https://static.api.kbs.co.kr/mediafactory/v1/contents?rtype=jsonp&sort_option=program_planned_date%7Cdesc&program_code=T2017-0270&descriptive_video_service_yn=N&page=1&page_size=9&&callback=angular.callbacks._0
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://static.api.kbs.co.kr/mediafactory/v1/contents?rtype=json&sort_option=%s&program_code=%s&descriptive_video_service_yn=N&page=%d&page_size=%d'
+          res = JSON.ObjectFromURL('https://static.api.kbs.co.kr/mediafactory/v1/contents?rtype=json&sort_option=%s&program_code=%s&descriptive_video_service_yn=N&page=%d&page_size=%d'
             % ( 'program_planned_date%7Cdesc', menu['data']['site']['meta']['program_code'], page, 18 ), sleep=0.5)
 
           if 'error_msg' in res:
@@ -1205,7 +1179,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               episode.rating = None     # float(v['avg_rating'])
               try:
                 if Prefs['use_episode_thumbnail'] and v['image_w'] not in episode.thumbs:
-                  episode.thumbs[v['image_w']] = Proxy.Preview(httpRequest(v['image_w'], cacheTime=0, sleep=0.5))
+                  episode.thumbs[v['image_w']] = Proxy.Preview(HTTP.Request(v['image_w'], cacheTime=0, sleep=0.5))
               except: pass
 
           page += 1
@@ -1222,7 +1196,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         if '/replay/' not in replay_url:
           try:
             # http://home.ebs.co.kr/bestdoctors/review (명의 헬스케어)
-            res = httpRequest(replay_url.replace('http:', 'https:'), follow_redirects=False).content
+            res = HTTP.Request(replay_url.replace('http:', 'https:'), follow_redirects=False).content
           except RedirectError as e:
             # => https://home.ebs.co.kr/bestdoctors/replay/1/list?courseId=BP0PAPG0000000014&stepId=01BP0PAPG0000000014
             replay_url = e.headers['location']
@@ -1231,7 +1205,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         for page in range(1, 41):
           # https://www.ebs.co.kr/tv/show?courseId=BP0PAPG0000000014&stepId=01BP0PAPG0000000014 # 명의 헬스케어
           # https://www.ebs.co.kr/tv/show?courseId=10016245&stepId=10035139&lectId=60444302 # 세상에 나쁜 개는 없다 시즌3
-          res = withTransientCookies(HTML.ElementFromURL, 'https://www.ebs.co.kr/tv/show/vodListNew', values={
+          res = HTML.ElementFromURL('https://www.ebs.co.kr/tv/show/vodListNew', values={
               'courseId': courseId,
               'stepId': stepId,
               'lectId': '666',    # '10962899',
@@ -1258,7 +1232,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               # if episode.summary and u'회차정보가 없습니다' not in episode.summary:
               #   continue
               # Log('E: S%s E%s %s %s' % (season_num, episode_num, episode_date, a.text.strip()))
-              show = withTransientCookies(HTML.ElementFromURL, 'https://www.ebs.co.kr/tv/show?prodId=&lectId=%s' % Regex('selVodList\(\'(\d+?)\'').search(a.get('href')).group(1), sleep=0.5)
+              show = HTML.ElementFromURL('https://www.ebs.co.kr/tv/show?prodId=&lectId=%s' % Regex('selVodList\(\'(\d+?)\'').search(a.get('href')).group(1), sleep=0.5)
               episode.summary = (show.xpath('//p[@class="detail_story"]') or      # https://www.ebs.co.kr/tv/show?... (극한직업)
                                  show.xpath('//div[@class="detail-page__text"]')  # https://bestdoctors.ebs.co.kr/bestdoctors/vodReplayView?...
                                 )[0].text.strip()
@@ -1297,7 +1271,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         #       try:
         #         thumb = div.xpath('a/div/img/@src')[0]
         #         if Prefs['use_episode_thumbnail'] and thumb not in episode.thumbs:
-        #           episode.thumbs[thumb] = Proxy.Preview(httpRequest(thumb, cacheTime=0, sleep=0.5))
+        #           episode.thumbs[thumb] = Proxy.Preview(HTTP.Request(thumb, cacheTime=0, sleep=0.5))
         #       except: pass
         #   nexta = res.xpath('//div[@class="pagination__number-area"]/strong/following-sibling::a[1]/@href | //button[contains(@class,"pagination__arrow--next")]/@onclick')
         #   if not nexta:
@@ -1333,7 +1307,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         #       try:
         #         thumb = a.xpath('img/@src')[0]
         #         if Prefs['use_episode_thumbnail'] and thumb not in episode.thumbs:
-        #           episode.thumbs[thumb] = Proxy.Preview(httpRequest(thumb, cacheTime=0, sleep=0.5))
+        #           episode.thumbs[thumb] = Proxy.Preview(HTTP.Request(thumb, cacheTime=0, sleep=0.5))
         #       except: pass
         #   nexta = res.xpath('//span[@class="num"]/a[@class="on"]/following-sibling::a[1] | //a[@class="page_next"]')
         #   if not nexta:
@@ -1351,11 +1325,11 @@ def updateDaumTV(metadata, media, daum_id=None):
         # https://www.tving.com/vod/player/E003636825
         program_code = Regex('/([A-Z]\d+)$').search(replay_url).group(1)
         if program_code.startswith('E'):
-          res = withTransientCookies(JSON.ObjectFromURL, 'https://api.tving.com/v2/media/content/info?mediaCode=%s&screenCode=CSSD0100&networkCode=CSND0900&osCode=CSOD0900&teleCode=CSCD0900&apiKey=%s'
+          res = JSON.ObjectFromURL('https://api.tving.com/v2/media/content/info?mediaCode=%s&screenCode=CSSD0100&networkCode=CSND0900&osCode=CSOD0900&teleCode=CSCD0900&apiKey=%s'
               % ( program_code, '1e7952d0917d6aab1f0293a063697610' ))
           program_code = res['body']['content']['program_code']
 
-        res = withTransientCookies(JSON.ObjectFromURL, ('https://api.tving.com/v2/media/frequency/program/%s?'
+        res = JSON.ObjectFromURL(('https://api.tving.com/v2/media/frequency/program/%s?'
             'order=new&screenCode=CSSD0100&networkCode=CSND0900&osCode=CSOD0900&teleCode=CSCD0900&apiKey=%s&'
             'cacheType=main&pageSize=20&&adult=all&free=all&guest=all&scope=all') % ( program_code, '1e7952d0917d6aab1f0293a063697610' ))
 
@@ -1372,7 +1346,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               # https://image.tving.com/upload/cms/caie/CAIE0200/E000920697.jpg
               thumb = 'https://image.tving.com' + result['episode']['image'][0]['url']
               if Prefs['use_episode_thumbnail'] and thumb not in episode.thumbs:
-                episode.thumbs[thumb] = Proxy.Preview(httpRequest(thumb, cacheTime=0, sleep=0.5))
+                episode.thumbs[thumb] = Proxy.Preview(HTTP.Request(thumb, cacheTime=0, sleep=0.5))
             except: pass
 
         replay_extracted = True
@@ -1384,7 +1358,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         if '/browse/' not in replay_url:
           try:
             # https://www.disneyplus.com/ko-kr/series/a-shop-for-killers/6pcuvK0SUuHI
-            res = httpRequest(replay_url, follow_redirects=False).content
+            res = HTTP.Request(replay_url, follow_redirects=False).content
           except Ex.HTTPError as e:
             if e.code == 308: # Permanent Redirect
               # => /ko-kr/browse/entity-7d607023-2f51-40f8-9316-b554b7a05c41
@@ -1393,7 +1367,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               raise
 
         # https://www.disneyplus.com/ko-kr/browse/entity-7d607023-2f51-40f8-9316-b554b7a05c41
-        page = withTransientCookies(HTML.ElementFromURL, replay_url)
+        page = HTML.ElementFromURL(replay_url)
 
         match = Regex(u'시즌 ?(\d+)$').search(metadata.title)
         season_num_expected = match.group(1) if match else '1'
@@ -1401,7 +1375,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         opt = page.xpath(u'//select[@id="season"]/option[text()="시즌 %s"]' % season_num_expected)[0]
         if opt.get('selected') == None:
           replay_url = urlparse.urljoin(replay_url, '?season=%s' % opt.get('value'))
-          page = withTransientCookies(HTML.ElementFromURL, replay_url)
+          page = HTML.ElementFromURL(replay_url)
 
         for li in page.xpath('//section[@data-testid="episodesContent"]//li'):
           try:
@@ -1417,7 +1391,7 @@ def updateDaumTV(metadata, media, daum_id=None):
 
             thumb = li.xpath('.//picture/source[1]/@srcset')[0].split(' ', 1)[0]
             if Prefs['use_episode_thumbnail'] and thumb not in episode.thumbs:
-              episode.thumbs[thumb] = Proxy.Preview(httpRequest(thumb, cacheTime=0, sleep=0.5))
+              episode.thumbs[thumb] = Proxy.Preview(HTTP.Request(thumb, cacheTime=0, sleep=0.5))
           except: pass
 
         replay_extracted = True
@@ -1500,12 +1474,24 @@ def updateDaumTV(metadata, media, daum_id=None):
 
   #   # (5) fill missing info
   #   # if Prefs['override_tv_id'] != 'None':
-  #   #   page = httpRequest(DAUM_TV_DETAIL2 % metadata.id).content
+  #   #   page = HTTP.Request(DAUM_TV_DETAIL2 % metadata.id).content
   #   #   match = Regex('<em class="title_AKA"> *<span class="eng">([^<]*)</span>').search(page)
   #   #   if match:
   #   #     metadata.original_title = match.group(1).strip()
 
 ####################################################################################################
+# Plex packs each request's cookies into the next local agent call.
+# Keep provider cookies during the operation, then discard them before serialization.
+def withTransientCookies(callback, *args):
+  try:
+    return callback(*args)
+  finally:
+    try:
+      HTTP.ClearCookies()
+    except Exception:
+      Log.Warn('Could not clear agent HTTP cookies')
+
+
 def updateMovieMetadata(metadata, media, lang):
   Log.Info("in update ID = %s" % metadata.id)
   updateDaumMovie(metadata, media)
@@ -1515,7 +1501,7 @@ def updateMovieMetadata(metadata, media, lang):
     title = metadata.original_title if metadata.original_title else metadata.title
     if Prefs['override_movie_id'] == 'IMDB':
       url = IMDB_TITLE_SRCH % urllib.quote_plus("%s %d" % (title.encode('utf-8'), metadata.year))
-      page = httpRequest( url ).content
+      page = HTTP.Request( url ).content
       match = RE_IMDB_ID.search(page)
       if match:
         metadata.id = match.group(1)
@@ -1550,7 +1536,7 @@ def updateTVMetadata(metadata, media, lang, force, periodic):
     title = metadata.original_title if metadata.original_title else metadata.title
     if Prefs['override_tv_id'] == 'TVDB':
       url = TVDB_TITLE_SRCH % urllib.quote_plus(title.encode('utf-8'))
-      xml = withTransientCookies(XML.ElementFromURL,  url )
+      xml = XML.ElementFromURL( url )
       node = xml.xpath('/Data/Series/seriesid')
       if node:
         metadata.id = node[0].text
