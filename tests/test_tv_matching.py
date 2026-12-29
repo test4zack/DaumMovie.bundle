@@ -45,6 +45,79 @@ class TVSearch(unittest.TestCase):
             self.assertEqual(self.agent["tvIdentity"](media), ("슈츠", "2018", "KBS2", "123"))
         self.assertEqual(self.agent["tvIdentity"](self.media(file)), ("슈츠", "2018", "USA", "456"))
 
+    def test_named_season_inherits_series_identity_before_file(self):
+        show = "슈츠 (2018) {platform-KBS2} {daum-123}"
+        file = "슈츠 (2018) {platform-USA} {daum-456} - S01E01 - 부제 [1080p H.264 AAC 2.0].mp4"
+        for season in ("슈츠 (2011) - Season 01", "슈츠 (2018) - Season 01", "슈츠 (2018) - S01", "슈츠 - Specials",
+                       "다른 작품 (2019) {platform-OCN} {daum-999} - Season 01"):
+            media = self.media(unicodedata.normalize("NFD", os.path.join("2018", show, season, file)))
+            self.assertEqual(self.agent["tvIdentity"](media), ("슈츠", "2018", "KBS2", "123"))
+
+    def test_named_season_without_parent_and_standalone_file(self):
+        name = "보이스 시즌2 (2018)"
+        for path in (name + " - S01/S01E02.mkv", name + " - S01E02 - 현장 - 제보 [720p].mkv"):
+            self.assertEqual(self.agent["tvIdentity"](self.media(path)), ("보이스 시즌2", "2018", None, None))
+
+    def test_numbered_episodes_use_registered_seasons(self):
+        season = self.agent['tvEpisodeSeason']
+        available = {'0': None, '1': None, '2': None}
+        self.assertEqual(season(available, '다중 시즌', '2'), '2')
+        self.assertEqual(season(available, '다중 시즌', '01'), '1')
+        self.assertIsNone(season(available, '다중 시즌'))
+        self.assertIsNone(season(available, '다중 시즌', '3'))
+        self.assertIsNone(season({'0': None}, '특별편'))
+        self.assertIsNone(season({'2020': None}, '날짜별 회차'))
+        self.assertEqual(season(available, '보이스 시즌2'), '2')
+
+    def test_separate_series_with_its_own_id_keeps_plex_number(self):
+        season = self.agent['tvEpisodeSeason']
+        self.assertEqual(season({'1': None}, '보이스 시즌2', '2'), '1')
+        self.assertIsNone(season({'1': None}, '독립 작품', '2'))
+        self.assertEqual(season({'0': None, '1': None}, '작품'), '1')
+
+    def test_provider_season_cannot_cross_series_boundary(self):
+        season = self.agent['tvEpisodeSeason']
+        self.assertIsNone(season({'1': None, '2': None}, '보이스 시즌2', '1'))
+        self.assertIsNone(season({'1': None}, '보이스 시즌2', '1'))
+
+        media = SimpleNamespace(title='보이스 시즌2 (2018) {platform-OCN}')
+        title, year = self.agent['updateTVIdentity'](media)
+        self.assertEqual(year, '2018')
+        self.assertEqual(season({'1': None, '2': None}, title, '2'), '2')
+        self.assertIsNone(season({'1': None, '2': None}, title, '1'))
+
+        for tagged in ('보이스 시즌2 {platform-OCN}', '보이스 시즌2 {daum-81509} [720p]'):
+            self.assertEqual(season({'1': None, '2': None}, tagged), '2')
+            self.assertIsNone(season({'1': None, '2': None}, tagged, '1'))
+
+    def test_date_fallback_and_same_episode_numbers_in_plex(self):
+        media = SimpleNamespace(seasons={})
+        metadata = SimpleNamespace(seasons={})
+        for key, number in [('1', '1'), ('2', '1'), ('2020', '2020-01-07')]:
+            media.seasons[key] = SimpleNamespace(episodes={number: None})
+            metadata.seasons[key] = SimpleNamespace(episodes={number: SimpleNamespace(title=key)})
+        find = self.agent['tvLocalEpisode']
+        key = self.agent['tvEpisodeSeason'](media.seasons, '작품', '2')
+        self.assertEqual(find(metadata, media, key, '1').title, '2')
+        self.assertEqual(find(metadata, media, 2020, '2020-01-07').title, '2020')
+        self.assertIsNone(find(metadata, media, key, '2'))
+        self.assertIsNone(find(metadata, media, None, '1'))
+        self.assertEqual(list(metadata.seasons['2'].episodes), ['1'])
+        media.seasons[2020] = media.seasons.pop('2020')
+        metadata.seasons[2020] = metadata.seasons.pop('2020')
+        self.assertEqual(find(metadata, media, 2020, '2020-01-07').title, '2020')
+
+    def test_direct_series_folder_and_provider_selection(self):
+        path = "/슈츠 (2018) {daum-81175}/슈츠 (2020) - S01E01 - 첫 출근 [720p].mkv"
+        self.assertEqual(self.agent["tvIdentity"](self.media(path)), ("슈츠", "2018", None, "81175"))
+        declared = self.agent['tvDeclaredSeason']
+        self.assertEqual(declared('보이스 시즌2 {platform-OCN}'), 2)
+        self.assertEqual(declared('보이스 시즌02 {platform-OCN}'), 2)
+        self.assertIsNone(declared('보이스 시즌00'))
+        self.assertIsNone(self.agent['tvEpisodeSeason']({'1': None}, '보이스 시즌02', '1'))
+        self.assertEqual(declared('보이스 시즌2 {daum-81509} [720p]'), 2)
+        self.assertIsNone(declared('응답하라 1994'))
+
     def test_legacy_and_non_daum_tags(self):
         for name in ("슈츠 (2018) - 720p", "슈츠 (2018) {tvdb-32} {tmdb-42}", "슈츠 (2018) {daum-0}"):
             value = self.agent["tvIdentity"](self.media("/2020/" + name + "/슈츠.E01.mp4"))
