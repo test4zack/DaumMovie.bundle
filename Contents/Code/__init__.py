@@ -255,7 +255,8 @@ def searchDaumMovie(results, media, lang):
 
 # 작품명 (첫 방영 연도) {platform-방송사 또는 OTT} {daum-작품ID}
 TV_NAME = Regex(r'^(.+?)\s+\(((?:19|20)\d{2})\)(?=$|[ ._{-])')
-TV_SEASON = Regex(r'(?i)^(?:s(?:eason)?[ ._-]*\d+|specials?)$')
+TV_SEASON = Regex(r'(?i)^(?:(.+?)\s+-\s+)?(?:s(?:eason)?[ ._-]*\d+|specials?)$')
+TV_SEASON_NUMBER = Regex(u'(?i)(?:시즌|season)[ ._-]*0*([1-9][0-9]*)$')
 TV_DAUM_TAG = Regex(r'(?i)\{daum-([1-9][0-9]*)\}')
 TV_PLATFORM_TAG = Regex(r'(?i)\{platform-([^{}]+)\}')
 TV_RELEASE = Regex(r'\s*\[[^\[\]]*\]\s*$')
@@ -268,9 +269,16 @@ def tvIdentity(media):
     raw = filename.encode('utf8') if isinstance(filename, unicode) else filename
     path = unicodedata.normalize('NFC', urllib.unquote(raw).decode('utf8', 'replace'))
     folder, name = os.path.split(path)
-    if TV_SEASON.match(os.path.basename(folder)):
-      folder = os.path.dirname(folder)
-    sources.extend([os.path.basename(folder), name])
+    leaf = os.path.basename(folder)
+    season = TV_SEASON.match(leaf)
+    if season:
+      # Keep the series identity even when the season directory repeats its name.
+      sources.append(os.path.basename(os.path.dirname(folder)))
+      if season.group(1):
+        sources.append(season.group(1))
+    elif leaf:
+      sources.append(leaf)
+    sources.append(name)
   sources.append(show)
   title, year, daum_id = None, media.year, None
   platform = None
@@ -508,6 +516,50 @@ def rankedDaumTV(title, year, platform=None):
       break
 
   return sorted(candidates.values(), key=lambda pair: -pair[0])
+
+def tvDeclaredSeason(title):
+  # Use the same season for provider navigation and for assigning episodes.
+  label = TV_PLATFORM_TAG.sub('', TV_DAUM_TAG.sub('', title or ''))
+  marker = TV_SEASON_NUMBER.search(TV_RELEASE.sub('', label).strip())
+  return int(marker.group(1)) if marker else None
+
+def tvEpisodeSeason(seasons, title, provider_season=None):
+  # Never guess season 1 from an episode number shared by multiple seasons.
+  registered = {}
+  for key in seasons:
+    if str(key).isdigit() and 0 < int(key) < 1900:
+      registered[int(key)] = key
+  declared = tvDeclaredSeason(title)
+  if provider_season is not None:
+    if not str(provider_season).isdigit() or int(provider_season) == 0:
+      return None
+    number = int(provider_season)
+    if declared is not None and number != declared:
+      return None
+    if number in registered:
+      return registered[number]
+    if declared is None:
+      return None
+  elif declared in registered:
+    return registered[declared]
+  # A sequel with its own Daum ID may be stored as a standalone S01.
+  if len(registered) == 1 and 1 in registered:
+    return registered[1]
+  return None
+
+def tvLocalEpisode(metadata, media, season, number):
+  # Plex can pass year-based seasons as integers or strings. Use existing media
+  # keys before accessing the auto-creating Plex metadata containers.
+  if season is None or number is None:
+    return None
+  for key in (str(season), season):
+    if key not in media.seasons:
+      continue
+    episodes = media.seasons[key].episodes
+    for ep in (str(number), number):
+      if ep in episodes:
+        return metadata.seasons[key].episodes[ep]
+  return None
 
 def updateTVIdentity(media):
   title = unicodedata.normalize('NFC', unicode(media.title or '')).strip()
@@ -785,9 +837,9 @@ def updateDaumTV(metadata, media, daum_id=None):
     updateTVFromFilm(metadata, media)
     return
 
-  def metadata_for(season, ep): 
-    return metadata.seasons[season].episodes[ep] if season in metadata.seasons and ep in metadata.seasons[season].episodes else None
-  
+  def metadata_for(season, ep):
+    return tvLocalEpisode(metadata, media, season, ep)
+
   def episode_set_directors(episode, directors):
     if directors:
       episode.directors.clear()
@@ -965,6 +1017,8 @@ def updateDaumTV(metadata, media, daum_id=None):
   vod = html.xpath(u'//dt[.="사이트"]/following-sibling::dd//a[.="다시보기"]/@href')
 
   replay_url = ''
+  episode_show, _ = updateTVIdentity(media)
+  numbered_season = tvEpisodeSeason(media.seasons, episode_show)
   replay_extracted = False
 
   if vod:
@@ -1016,7 +1070,7 @@ def updateDaumTV(metadata, media, daum_id=None):
               # if '-' in match.group(1):
               #   Log.Debug('*** %s' % episode_num)
               for episode_num in match.group(1).split('-'):
-                episode = (metadata_for('1', episode_num)
+                episode = (metadata_for(numbered_season, episode_num)
                         or metadata_for(date_based_season_num, date_based_episode_num))
                 if episode:
                   episode.summary = String.DecodeHTMLEntities(String.StripTags(cont['Preview'])).strip()
@@ -1138,7 +1192,7 @@ def updateDaumTV(metadata, media, daum_id=None):
             else:
               episode_nums.append(str(v['content']['contentnumber']))
             for episode_num in episode_nums:
-              episode = (metadata_for('1', episode_num)
+              episode = (metadata_for(numbered_season, episode_num)
                       or metadata_for(date_based_season_num, date_based_episode_num))
               if episode:
                 episode.summary = String.DecodeHTMLEntities(v['synopsis']).strip()
@@ -1193,7 +1247,7 @@ def updateDaumTV(metadata, media, daum_id=None):
             date_based_episode_num = episode_date.strftime('%Y-%m-%d')
             if v['program_sequence_number']:
               episode_num = str(v['program_sequence_number'])
-              episode = (metadata_for('1', episode_num)
+              episode = (metadata_for(numbered_season, episode_num)
                       or metadata_for(date_based_season_num, date_based_episode_num))
             else:
               # Log.Debug('*** no sequence number')
@@ -1250,7 +1304,7 @@ def updateDaumTV(metadata, media, daum_id=None):
             match = Regex(u'^(\d+)회').search(a.text.strip())
             if match:
               episode_num = match.group(1)
-              episode = (metadata_for('1', episode_num)
+              episode = (metadata_for(numbered_season, episode_num)
                       or metadata_for(date_based_season_num, date_based_episode_num))
             else:
               episode = metadata_for(date_based_season_num, date_based_episode_num)
@@ -1362,7 +1416,7 @@ def updateDaumTV(metadata, media, daum_id=None):
         for result in res['body']['result']:
           episode_date = Datetime.ParseDate(str(result['episode']['broadcast_date'])).date()
           episode_num = str(result['episode']['frequency'])
-          episode = metadata_for('1', episode_num)
+          episode = metadata_for(numbered_season, episode_num)
           if episode:
             episode.summary = result['episode']['synopsis']['ko']
             episode.originally_available_at = episode_date
@@ -1395,9 +1449,8 @@ def updateDaumTV(metadata, media, daum_id=None):
         # https://www.disneyplus.com/ko-kr/browse/entity-7d607023-2f51-40f8-9316-b554b7a05c41
         page = withTransientCookies(HTML.ElementFromURL, replay_url)
 
-        match = Regex(u'시즌 ?(\d+)$').search(metadata.title)
-        season_num_expected = match.group(1) if match else '1'
-        
+        season_num_expected = str(tvDeclaredSeason(episode_show) or 1)
+
         opt = page.xpath(u'//select[@id="season"]/option[text()="시즌 %s"]' % season_num_expected)[0]
         if opt.get('selected') == None:
           replay_url = urlparse.urljoin(replay_url, '?season=%s' % opt.get('value'))
@@ -1409,7 +1462,10 @@ def updateDaumTV(metadata, media, daum_id=None):
             season_num, episode_num, episode_title = Regex(u'시즌 (\d+): (\d+)회 (.*)').search(p[0].text).group(1, 2, 3)
             # Log.Debug('S{} E{} {}, {}'.format(season_num, episode_num, episode_title, p[1].text))
 
-            episode = metadata.seasons['1'].episodes[episode_num]
+            target_season = tvEpisodeSeason(media.seasons, episode_show, season_num)
+            episode = metadata_for(target_season, episode_num)
+            if episode is None:
+              continue
             episode.summary = p[1].text
             episode.originally_available_at = metadata.originally_available_at
             episode.title = episode_title
@@ -1484,7 +1540,7 @@ def updateDaumTV(metadata, media, daum_id=None):
       episode_num = page.xpath(u'substring-before(//option[@selected]/@value,"회")')
       episode_title = page.xpath('//strong[@class="tit_story"]/text()')
       if episode_num:
-        episode = (metadata_for('1', episode_num)
+        episode = (metadata_for(numbered_season, episode_num)
                 or metadata_for(date_based_season_num, date_based_episode_num))
       else: # 응답하라 1988: 시청지도서
         episode = metadata_for(date_based_season_num, date_based_episode_num)
