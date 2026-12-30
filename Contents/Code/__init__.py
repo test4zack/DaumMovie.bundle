@@ -832,6 +832,67 @@ def updateDaumMovie(metadata, media):
 
   Log.Debug('Total %d posters, %d artworks' %(len(metadata.posters), len(metadata.art)))
 
+def daumTVPerson(li, name):
+  if not name:
+    return None
+  person = {'name': name}
+  photo = li.xpath('normalize-space(.//div[@class="item-thumb"]//img/@data-original-src)')
+  if photo and photo != 'thumb_noimg':
+    person['photo'] = originalImageUrlFromCdnUrl(photo)
+  return person
+
+def daumTVCast(li):
+  spans = [s.strip() for s in li.xpath('.//div[@class="item-title"]/strong/*/span/text()')]
+  if len(spans) == 2 and spans[1] == u'역':
+    name = li.xpath('normalize-space(.//div[@class="item-contents"]/p/*[self::a or self::span])')
+    person = daumTVPerson(li, name)
+    if person and spans[0]:
+      person['role'] = spans[0]
+    return person
+
+  # 배역이 없으면 제목에 배우 이름, 설명에 '출연'이 표시된다.
+  if li.xpath(u'normalize-space(.//div[@class="item-contents"])') == u'출연':
+    return daumTVPerson(li, li.xpath('normalize-space(.//div[@class="item-title"])'))
+
+def daumTVCrew(li):
+  job = li.xpath('normalize-space(.//div[@class="item-contents"]/span)')
+  if job in (u'감독', u'연출', u'조감독'):
+    field = 'directors'
+  elif job in (u'제작', u'프로듀서', u'책임프로듀서', u'기획'):
+    field = 'producers'
+  elif job in (u'극본', u'각본', u'원작', u'작가'):
+    field = 'writers'
+  else:
+    return None
+  person = daumTVPerson(li, li.xpath('normalize-space(.//div[@class="item-title"])'))
+  if person:
+    return field, person
+
+def setTVPeople(target, people):
+  if not people:
+    return
+  target.clear()
+  for person in people:
+    entry = target.new()
+    entry.name = person['name']
+    if 'role' in person:
+      entry.role = person['role']
+    if 'photo' in person:
+      entry.photo = person['photo']
+
+def setTVEpisodeCrew(episode, crew):
+  for field, people in crew.items():
+    if people:
+      setTVPeople(getattr(episode, field), people)
+
+def setTVSeasonCrew(metadata, media, season, crew):
+  # Plex TV 모델에서 제작진은 회차에 저장된다. 로컬에 있는 본편만 처리한다.
+  if season is None or not any(crew.values()):
+    return
+  for number in media.seasons[season].episodes:
+    if str(number).isdigit() and int(number) > 0:
+      setTVEpisodeCrew(tvLocalEpisode(metadata, media, season, number), crew)
+
 def updateDaumTV(metadata, media, daum_id=None):
   if metadata.id.startswith('movie-'):
     updateTVFromFilm(metadata, media)
@@ -839,26 +900,6 @@ def updateDaumTV(metadata, media, daum_id=None):
 
   def metadata_for(season, ep):
     return tvLocalEpisode(metadata, media, season, ep)
-
-  def episode_set_directors(episode, directors):
-    if directors:
-      episode.directors.clear()
-      for director in directors:
-        meta_director = episode.directors.new()
-        if 'name' in director:
-          meta_director.name = director['name']
-        if 'photo' in director:
-          meta_director.photo = director['photo']
-
-  def episode_set_writers(episode, writers):
-    if writers:
-      episode.writers.clear()
-      for writer in writers:
-        meta_writer = episode.writers.new()
-        if 'name' in writer:
-          meta_writer.name = writer['name']
-        if 'photo' in writer:
-          meta_writer.photo = writer['photo']
 
   # (1) from detail page
   html = daumHTML(DAUM_TV_DETAIL % (urllib.quote(media.title.encode('utf8')), daum_id or metadata.id))
@@ -902,10 +943,8 @@ def updateDaumTV(metadata, media, daum_id=None):
     Log.Debug(traceback.format_exc())
 
   # (2) cast crew
-  directors = list()
-  producers = list()
-  writers = list()
-  roles = list()
+  crew = dict(directors=[], writers=[], producers=[])
+  roles = []
 
   # TV검색 > 출연
   cast_a = html.xpath(u'//div[@class="c-section-tab"]//li/a[.="출연"]')
@@ -913,22 +952,10 @@ def updateDaumTV(metadata, media, daum_id=None):
     # https://search.daum.net/search?w=tv&q=%EC%97%B0%EC%9D%B8%20%EC%B6%9C%EC%97%B0%EC%A7%84&coll=tv-main&spId=94848&spt=tv-casting&DA=TVP&rtmaxcoll=TVP
     page = daumHTML('https://search.daum.net/search%s' % cast_a[0].get('href'))
     for li in page.xpath(u'//div[@id="tvpColl"]//div[@class="cont_pannel cont_cast"]//div[@data-tab="제작"]//li'):
-      try:
-        role = li.xpath('.//div[@class="item-contents"]/span')[0].text.strip()
-        photo = li.xpath('.//div[@class="item-thumb"]//img/@data-original-src')[0]
-        cast = dict()
-        cast['name'] = li.xpath('.//div[@class="item-title"]/span')[0].text.strip()
-        cast['photo'] = originalImageUrlFromCdnUrl(photo) if photo != 'thumb_noimg' else None
-
-        if role in [u'감독', u'연출', u'조감독']:
-          directors.append(cast)
-        elif role in [u'제작', u'프로듀서', u'책임프로듀서', u'기획']:
-          producers.append(cast)
-        elif role in [u'극본', u'각본', u'원작', u'작가']:
-          writers.append(cast)
-        else:
-          Log.Debug('Unknown role %s' % role)
-      except: pass
+      credit = daumTVCrew(li)
+      if credit:
+        field, person = credit
+        crew[field].append(person)
 
     lis = page.xpath(u'//div[@id="tvpColl"]//div[@class="cont_pannel cont_cast"]//div[@data-tab="출연"]//li')
     if page.xpath(u'.//span[@class="ico-pmp" and text()="펼쳐보기"]'):
@@ -951,31 +978,10 @@ def updateDaumTV(metadata, media, daum_id=None):
         qsearch.update(qsearch2['RESULT_DATA']['data']['qs-params'])
 
     for li in lis:
-      try:
-        spans = [s.strip() for s in li.xpath('.//div[@class="item-title"]/strong/*/span/text()')]
-        if len(spans) == 2 and spans[1] == '역':
-          role = spans[0]
-          name = li.xpath('.//div[@class="item-contents"]/p/a | .//div[@class="item-contents"]/p/span')[0].text
-          photo = li.xpath('.//div[@class="item-thumb"]//img/@data-original-src')[0]
-
-          cast = dict()
-          cast['name'] = name
-          cast['role'] = role
-          if photo != 'thumb_noimg':
-            cast['photo'] = originalImageUrlFromCdnUrl(photo)
-          roles.append(cast)
-      except: Log.Debug(''.join(traceback.format_exc()))
-
-    if roles:
-      metadata.roles.clear()
-      for role in roles:
-        meta_role = metadata.roles.new()
-        if 'role' in role:
-          meta_role.role = role['role']
-        if 'name' in role:
-          meta_role.name = role['name']
-        if 'photo' in role:
-          meta_role.photo = role['photo']
+      person = daumTVCast(li)
+      if person:
+        roles.append(person)
+    setTVPeople(metadata.roles, roles)
 
   # TV검색 > 정보 > 사이트 > 공식홈
   home = html.xpath(u'//dt[.="사이트"]/following-sibling::dd//a[.="공식홈"]/@href')
@@ -1019,6 +1025,7 @@ def updateDaumTV(metadata, media, daum_id=None):
   replay_url = ''
   episode_show, _ = updateTVIdentity(media)
   numbered_season = tvEpisodeSeason(media.seasons, episode_show)
+  setTVSeasonCrew(metadata, media, numbered_season, crew)
   replay_extracted = False
 
   if vod:
@@ -1539,18 +1546,16 @@ def updateDaumTV(metadata, media, daum_id=None):
       date_based_episode_num = episode_date.strftime('%Y-%m-%d')
       episode_num = page.xpath(u'substring-before(//option[@selected]/@value,"회")')
       episode_title = page.xpath('//strong[@class="tit_story"]/text()')
-      if episode_num:
-        episode = (metadata_for(numbered_season, episode_num)
-                or metadata_for(date_based_season_num, date_based_episode_num))
-      else: # 응답하라 1988: 시청지도서
+      episode = metadata_for(numbered_season, episode_num) if episode_num else None
+      if not episode:
         episode = metadata_for(date_based_season_num, date_based_episode_num)
+        if episode:
+          setTVEpisodeCrew(episode, crew)
       if episode:
         episode.summary = page.xpath('//p[@class="desc_story"]/text()')[0]
         episode.originally_available_at = episode_date
         episode.title = episode_title[0] if episode_title else date_based_episode_num
         episode.rating = None
-        episode_set_directors(episode, directors)
-        episode_set_writers(episode, writers)
 
       episode_href = page.xpath(u'//div[@class="paging"]/a[span[.="이전 회차"]]/@href')
 
