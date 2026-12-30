@@ -16,9 +16,9 @@
   },
   {
     "id": "daum_requests_per_second",
-    "label": "Daum requests per second (0 = unlimited, default 0.5)",
+    "label": "Daum requests per second (0 = unlimited, default 10)",
     "type": "text",
-    "default": "0.5"
+    "default": "10"
   },
   {
     "id": "max_num_posters",
