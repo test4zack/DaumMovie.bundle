@@ -39,14 +39,31 @@ class DaumPacing(TestCase):
         self.starts.append(self.now)
         return SimpleNamespace(content="Test")
 
+    def test_rate_labels_match_the_default(self):
+        strings = Path(__file__).parents[1] / 'Contents/Strings/ko.json'
+        label = self.rate['label']
+        default = self.rate['default']
+        self.assertIn('0 = unlimited, default ' + default + ')', label)
+        self.assertIn('0 = 무제한, 기본값 ' + default + ')', json.loads(strings.read_text())[label])
+
     def test_default_and_updated_rate_use_same_clock(self):
-        self.assertEqual(self.rate['default'], '0.5')
+        self.assertEqual(self.rate['default'], '10')
+        self.assertEqual(self.scope['daumRequestInterval'](), 0.1)
         self.request('search')
-        self.now += .25
+        self.now += .025
         self.request('details')
         self.scope['Prefs'][self.rate['id']] = '2'
         self.request('casting')
-        self.assertEqual(self.starts, [10000, 10002, 10002.5])
+        self.assertEqual(self.starts, [10000, 10000.1, 10000.6])
+
+    def test_positive_rates_have_no_cap(self):
+        for value in ('0.5', '10', '10.5', '25', '1000'):
+            self.scope['Prefs'][self.rate['id']] = value
+            self.assertEqual(self.scope['daumRequestInterval'](), 1.0 / float(value))
+
+    def test_missing_preference_uses_ten(self):
+        del self.scope['Prefs'][self.rate['id']]
+        self.assertEqual(self.scope['daumRequestInterval'](), 0.1)
 
     def test_zero_has_no_pacing_or_lock(self):
         self.scope['Prefs'][self.rate['id']] = '0'
@@ -71,9 +88,9 @@ class DaumPacing(TestCase):
         self.scope['HTTP'].Request.assert_called_once()
 
     def test_empty_or_invalid_rate_keeps_default(self):
-        for value in ['', 'nan', '-1', 'invalid']:
+        for value in ['', 'nan', 'inf', '-inf', '-1', 'invalid', None]:
             self.scope['Prefs'][self.rate['id']] = value
-            self.assertEqual(self.scope['daumRequestInterval'](), 2.0)
+            self.assertEqual(self.scope['daumRequestInterval'](), 0.1)
 
 
 class TVCard(TestCase):

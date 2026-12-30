@@ -1,5 +1,5 @@
 {
-  "Daum requests per second (0 = unlimited, default 0.5)": "다음 초당 요청 수 (0 = 무제한, 기본값 0.5)",
+  "Daum requests per second (0 = unlimited, default 10)": "다음 초당 요청 수 (0 = 무제한, 기본값 10)",
   "Daum recheck interval for TMDB shows (days)": "TMDB 연결 작품의 다음 자동 재검색 간격(일)",
   "TMDB API Read Access Token (optional, TV fallback)": "TMDB API Read Access Token (선택, 드라마 보조 검색)",
   "Maximum Number of Posters": "최대 포스터 개수",

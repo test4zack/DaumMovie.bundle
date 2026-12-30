@@ -81,11 +81,11 @@ def daumRequestInterval():
     rate = float(Prefs['daum_requests_per_second'])
     if rate == 0:
       return 0
-    if 0 < rate <= 10:
+    if 0 < rate < float('inf'):
       return 1.0 / rate
-  except (ValueError, TypeError):
+  except (KeyError, ValueError, TypeError, OverflowError):
     pass
-  return 2.0
+  return 0.1
 
 def daumRequest(url, **options):
   interval = daumRequestInterval()
